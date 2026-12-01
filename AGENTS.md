@@ -6,7 +6,7 @@ Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGEN
 
 ## Rules
 
-- **Git**: commit + push straight to `main`, no branches/PRs (except big renames). Public repo, MIT.
+- **Git**: no PRs, never commit on `main` itself: branch in a worktree `../workstation-connect-<name>`, commit there, then in the main checkout `git pull --ff-only && git merge --no-ff <branch> && git push` (PR only for big renames). Public repo, MIT.
 - `laptop/`: Rust `workstation-connect` (daemon, waybar, menu, clip/send/browse/screen, setup, update, selftest). bluer 0.17 + zbus 5 + nmcli + ureq. `spike/`: phase 0 experiments.
 - Check: `cd laptop && cargo test && cargo clippy` (clean), `cargo build --release`.
 - **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys).
