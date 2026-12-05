@@ -1,0 +1,20 @@
+# Written by workstation-connect's laptop/kdeconnect/build; edits are overwritten.
+# Name must stay app-org.kde.kdeconnect.daemon@*.service: xdg-desktop-portal (luminous)
+# derives the app id org.kde.kdeconnect.daemon from it (trackpad whitelist).
+[Unit]
+Description=KDE Connect daemon (workstation-connect build)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.kde.kdeconnect
+ExecStart=@PREFIX@/bin/kdeconnectd
+Environment=QT_PLUGIN_PATH=@PREFIX@/lib/qt6/plugins
+Environment=QML_IMPORT_PATH=@PREFIX@/lib/qt6/qml
+Environment=XDG_DATA_DIRS=@PREFIX@/share:/usr/local/share:/usr/share
+Slice=app.slice
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

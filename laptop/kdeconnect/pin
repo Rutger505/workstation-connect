@@ -1,0 +1,5 @@
+# kdeconnect-kde release built by ./build (sourced). Bump both together; sha256 of
+# https://download.kde.org/stable/release-service/$KDECONNECT_VERSION/src/kdeconnect-kde-$KDECONNECT_VERSION.tar.xz
+# (cross-check: Arch's PKGBUILD sha256sums, or gpg --verify the .sig).
+KDECONNECT_VERSION=26.08.3
+KDECONNECT_SHA256=f554a190cc15039f12af14b1f4ccdb3754a308327623a750bc3f4f59b59239fd
