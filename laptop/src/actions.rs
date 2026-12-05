@@ -15,18 +15,21 @@ pub enum Action {
     SendFiles,
     Browse,
     Screen,
+    /// Pause/Resume: menu shows the one matching the daemon's state; Toggle when it's unknown.
     Pause,
+    Resume,
+    Toggle,
     /// Only in the menu while the daemon reports an update.
     Update,
 }
 
 impl Action {
-    pub const MENU: [Action; 5] = [
+    /// Fixed menu entries; the pause entry ([`pause_action`]) and Update follow.
+    pub const MENU: [Action; 4] = [
         Action::SendFiles,
         Action::Clipboard,
         Action::Browse,
         Action::Screen,
-        Action::Pause,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,7 +38,9 @@ impl Action {
             Action::Clipboard => "󰅌  Send clipboard to phone",
             Action::Browse => "󰉋  Browse phone files",
             Action::Screen => "󰍹  Phone screen (scrcpy)",
-            Action::Pause => "󰏤  Pause / resume auto hotspot",
+            Action::Pause => "󰏤  Pause everything (hotspot + KDE Connect)",
+            Action::Resume => "󰐊  Resume everything (hotspot + KDE Connect)",
+            Action::Toggle => "󰏤  Pause / resume everything (hotspot + KDE Connect)",
             Action::Update => "󰚰  Update workstation-connect",
         }
     }
@@ -54,8 +59,14 @@ async fn phone(kde: &Kde) -> Result<String> {
 
 pub async fn run(action: Action, files: Vec<std::path::PathBuf>) -> Result<()> {
     info!(?action, files = files.len(), "action");
-    if action == Action::Pause {
-        println!("{}", crate::ctl::request("toggle").await?);
+    let ctl = match action {
+        Action::Pause => Some("pause"),
+        Action::Resume => Some("resume"),
+        Action::Toggle => Some("toggle"),
+        _ => None,
+    };
+    if let Some(cmd) = ctl {
+        println!("{}", crate::ctl::request(cmd).await?);
         return Ok(());
     }
     if action == Action::Screen {
@@ -93,7 +104,9 @@ pub async fn run(action: Action, files: Vec<std::path::PathBuf>) -> Result<()> {
                 .context("xdg-open")?;
             Ok(())
         }
-        Action::Screen | Action::Pause | Action::Update => unreachable!(),
+        Action::Screen | Action::Pause | Action::Resume | Action::Toggle | Action::Update => {
+            unreachable!()
+        }
     }
 }
 
@@ -229,6 +242,7 @@ pub async fn menu() -> Result<()> {
     let view = fresh_status().await;
     let info = info_line(crate::update::VERSION, &view);
     let mut actions = Action::MENU.to_vec();
+    actions.push(pause_action(&view));
     if offer_update(&view) {
         actions.push(Action::Update);
     }
@@ -325,6 +339,17 @@ fn view_name(v: &MenuStatus) -> &'static str {
         MenuStatus::CheckTimedOut(_) => "check timed out",
         MenuStatus::Checked(_) => "checked",
     }
+}
+
+/// Pause entry matching the daemon's state; Toggle when the status has no `paused`.
+fn pause_action(view: &MenuStatus) -> Action {
+    let a = match view.status().and_then(|v| v["paused"].as_bool()) {
+        Some(true) => Action::Resume,
+        Some(false) => Action::Pause,
+        None => Action::Toggle,
+    };
+    debug!(action = ?a, "menu: pause entry");
+    a
 }
 
 /// Update item in the menu: daemon reports an update, not while an auto-update runs (its lock
@@ -511,12 +536,33 @@ mod tests {
     }
 
     #[test]
+    fn pause_entry_follows_state() {
+        let st = |p: serde_json::Value| MenuStatus::Checked(serde_json::json!({ "paused": p }));
+        assert_eq!(pause_action(&st(true.into())), Action::Resume);
+        assert_eq!(pause_action(&st(false.into())), Action::Pause);
+        assert_eq!(pause_action(&MenuStatus::NoDaemon), Action::Toggle);
+        assert_eq!(
+            pause_action(&MenuStatus::CheckTimedOut(None)),
+            Action::Toggle
+        );
+    }
+
+    #[test]
     fn menu_labels_unique() {
-        let mut l: Vec<_> = Action::MENU.iter().map(|a| a.label()).collect();
-        l.push(Action::Update.label());
+        let extra = [
+            Action::Pause,
+            Action::Resume,
+            Action::Toggle,
+            Action::Update,
+        ];
+        let mut l: Vec<_> = Action::MENU
+            .iter()
+            .chain(&extra)
+            .map(|a| a.label())
+            .collect();
         l.sort();
         l.dedup();
-        assert_eq!(l.len(), Action::MENU.len() + 1);
+        assert_eq!(l.len(), Action::MENU.len() + extra.len());
         assert!(
             l.iter().all(|a| !a.starts_with(INFO_ICON)),
             "info line looks like an action"

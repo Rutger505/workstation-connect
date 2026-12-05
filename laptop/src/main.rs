@@ -42,7 +42,7 @@ enum Command {
     Pause,
     /// Resume automation.
     Resume,
-    /// Toggle pause (waybar on-click).
+    /// Toggle pause (hotspot + KDE Connect).
     Toggle,
     /// Waybar custom module (exec, return-type json).
     Waybar,
