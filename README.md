@@ -4,7 +4,7 @@ Phone ↔ laptop link for a Pixel 9 and an Arch/Hyprland laptop.
 
 - Phone app: [Rutger505/workstation-connect-android](https://github.com/Rutger505/workstation-connect-android),
   a KDE Connect Android fork (GPL) with its own home screen, auto hotspot (Bluetooth RFCOMM server +
-  Shizuku tethering) and a trackpad with volume keys as mouse buttons.
+  Shizuku tethering) and a trackpad with volume keys as mouse buttons plus a keyboard button (phone keyboard types into the focused laptop field).
 - `laptop/`: `workstation-connect`, Rust daemon (NetworkManager watch, Bluetooth trigger) + CLI + waybar module +
   action menu. Uses headless `kdeconnectd` over D-Bus as the engine for notifications, clipboard,
   files and pairing.

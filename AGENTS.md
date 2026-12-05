@@ -23,7 +23,8 @@ Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGEN
 - Must work without a shared LAN (eduroam client isolation, train without Wi-Fi). Bluetooth = control channel only, never data.
 - **Hotspot only** (2026-11-23): BT PAN on the laptop's MT7921 unusable (phone-gateway RTT 2-60 s, Wi-Fi off 2-6 s, kernel NETDEV WATCHDOG tx timeouts on the PAN iface). Want BT tethering back: git history (c150355 era) + newer kernel/firmware or a USB BT dongle.
 - Switch networks exactly once, never flap: each saved Wi-Fi one try per session, `ignore_ssids` for train Wi-Fi. Open connections (Discord, websockets) drop + reconnect: accepted.
-- Out of scope: typing via phone (scrcpy does it), answering calls, ring phone/laptop, own laptop notification popups.
+- Typing via phone: trackpad keyboard button (phone IME → kdeconnectd mousepad, injected via luminous like the pointer).
+- Out of scope: answering calls, ring phone/laptop, own laptop notification popups.
 
 ## Pitfalls
 
@@ -41,8 +42,9 @@ Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGEN
 - Captive-portal Wi-Fi is downed first, else it keeps the default route.
 - Hotspot connection is set `802-11-wireless.hidden yes` by the daemon: NM probes the SSID instead of waiting for a scan.
 - Trackpad on Hyprland: xdph has no RemoteDesktop portal → luminous for RemoteDesktop only, whitelist only `org.kde.kdeconnect.daemon` (never `remote_permission_check = false`); kdeconnectd must run in `app-org.kde.kdeconnect.daemon@autostart.service` (D-Bus override), never bare/exec-once, else empty app ID and a hanging session. Setup in README.
+- Phone typing: kdeconnectd sends text as keysyms, luminous maps them onto the compositor's active keymap (levels 0-2: plain, Shift, AltGr). Chars not on that layout (é on plain `us`, emoji) are dropped with a luminous `Could not find keycode for keysym` warning; no fix laptop-side.
 
 ## Hardware status
 
 - Laptop: Acer A715-42G, MT7921 (Wi-Fi + BT). Also tested on Rutger's desktop (Omarchy, Realtek USB BT).
-- Protocol v6 (Tailscale exchange): untested on hardware. v5 RFCOMM link: untested since the `btsock::settled` fix (e166f98). Auto hotspot flow untested since BT tethering was dropped.
+- Protocol v6 (Tailscale exchange): untested on hardware. Phone typing (trackpad keyboard button): untested on hardware. v5 RFCOMM link: untested since the `btsock::settled` fix (e166f98). Auto hotspot flow untested since BT tethering was dropped.
