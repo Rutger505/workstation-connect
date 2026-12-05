@@ -1,4 +1,5 @@
-//! One-shot actions on the phone (menu, Hyprland binds) via kdeconnectd, plus scrcpy.
+//! One-shot actions on the phone (menu, Hyprland binds) via kdeconnectd, plus scrcpy (`screen.rs`).
+//! Failures: error in the journal, desktop notification, log upload (daemon, reason `action-fail`).
 
 use crate::config::Config;
 use crate::kde::{Kde, file_url};
@@ -7,7 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -39,6 +40,90 @@ impl Action {
             Action::Update => "󰚰  Update workstation-connect",
         }
     }
+
+    /// Notification title on failure.
+    pub fn failed(self) -> &'static str {
+        match self {
+            Action::SendFiles => "Sending files to the phone failed",
+            Action::Clipboard => "Sending the clipboard to the phone failed",
+            Action::Browse => "Browsing phone files failed",
+            Action::Screen => "Phone screen failed",
+            Action::Pause => "Pause / resume failed",
+            Action::Update => "Starting the update failed",
+        }
+    }
+}
+
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The failure upload waits at most this long (the daemon keeps going after).
+const UPLOAD_WAIT: Duration = Duration::from_secs(15);
+/// Notification body cap (notification daemons cut long bodies anyway).
+const NOTIFY_MAX: usize = 600;
+
+/// Failed action: error to the journal, desktop notification, log upload. Returns the error.
+pub async fn report(title: &str, e: anyhow::Error) -> anyhow::Error {
+    let msg = format!("{e:#}");
+    error!(title, "action failed: {msg}");
+    notify(title, &msg).await;
+    upload_failure().await;
+    e
+}
+
+/// Cuts `s` to at most `max` bytes at a char boundary, with "…".
+fn shorten(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+/// notify-send; missing or failing: logged, the error is in the journal and on stderr anyway.
+async fn notify(title: &str, body: &str) {
+    if !which("notify-send") {
+        warn!("notify-send not installed (libnotify): no desktop notification");
+        return;
+    }
+    let res = tokio::time::timeout(
+        NOTIFY_TIMEOUT,
+        Command::new("notify-send")
+            .args([
+                "--app-name=workstation-connect",
+                "--urgency=normal",
+                "--icon=phone",
+                title,
+                &shorten(body, NOTIFY_MAX),
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    match res {
+        Ok(Ok(o)) if o.status.success() => debug!("failure notification shown"),
+        Ok(Ok(o)) => warn!(
+            status = %o.status,
+            "notify-send: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Ok(Err(e)) => warn!("notify-send: {e}"),
+        Err(_) => warn!("notify-send: no exit in {} s", NOTIFY_TIMEOUT.as_secs()),
+    }
+}
+
+/// Has the daemon upload the logs now (includes this action's journal lines).
+async fn upload_failure() {
+    let req = serde_json::json!({"cmd": "upload", "reason": "action-fail"}).to_string();
+    match tokio::time::timeout(UPLOAD_WAIT, crate::ctl::request(&req)).await {
+        Ok(Ok(answer)) => debug!("failure log upload: {answer}"),
+        Ok(Err(e)) => debug!("failure log upload: {e:#}"),
+        Err(_) => debug!(
+            "failure log upload: no answer in {} s, the daemon continues",
+            UPLOAD_WAIT.as_secs()
+        ),
+    }
 }
 
 async fn phone(kde: &Kde) -> Result<String> {
@@ -52,14 +137,30 @@ async fn phone(kde: &Kde) -> Result<String> {
     kde.find_phone(want.as_deref()).await
 }
 
+/// Runs an action; failures are reported (journal, notification, log upload).
 pub async fn run(action: Action, files: Vec<std::path::PathBuf>) -> Result<()> {
     info!(?action, files = files.len(), "action");
+    let t = std::time::Instant::now();
+    match run_inner(action, files).await {
+        Ok(()) => {
+            info!(
+                ?action,
+                elapsed_ms = t.elapsed().as_millis() as u64,
+                "action done"
+            );
+            Ok(())
+        }
+        Err(e) => Err(report(action.failed(), e).await),
+    }
+}
+
+async fn run_inner(action: Action, files: Vec<std::path::PathBuf>) -> Result<()> {
     if action == Action::Pause {
         println!("{}", crate::ctl::request("toggle").await?);
         return Ok(());
     }
     if action == Action::Screen {
-        return screen().await;
+        return crate::screen::run().await;
     }
     if action == Action::Update {
         return update_in_terminal();
@@ -206,8 +307,17 @@ fn expand_home(p: &str) -> std::path::PathBuf {
     }
 }
 
-/// Launcher menu (walker/fuzzel/wofi/rofi in dmenu mode, or config `menu`).
+/// Launcher menu (walker/fuzzel/wofi/rofi in dmenu mode, or config `menu`), then the picked
+/// action. Failures of either are reported.
 pub async fn menu() -> Result<()> {
+    match pick().await {
+        Ok(Some(a)) => run(a, vec![]).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(report("Phone menu failed", e).await),
+    }
+}
+
+async fn pick() -> Result<Option<Action>> {
     let configured = match Config::load() {
         Ok(c) => c.menu,
         Err(e) => {
@@ -243,15 +353,13 @@ pub async fn menu() -> Result<()> {
     let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if picked == info.trim() {
         debug!("menu: info line picked, nothing to do");
-        return Ok(());
+        return Ok(None);
     }
-    match actions.into_iter().find(|a| a.label() == picked) {
-        Some(a) => run(a, vec![]).await,
-        None => {
-            debug!(status = %out.status, "menu: nothing picked");
-            Ok(()) // cancelled
-        }
+    let action = actions.into_iter().find(|a| a.label() == picked);
+    if action.is_none() {
+        debug!(status = %out.status, "menu: nothing picked"); // cancelled
     }
+    Ok(action)
 }
 
 /// The menu waits this long for the daemon's update check, then opens without its result.
@@ -396,7 +504,7 @@ fn update_in_terminal() -> Result<()> {
     Ok(())
 }
 
-fn which(bin: &str) -> bool {
+pub fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
         .unwrap_or(false)
@@ -439,76 +547,10 @@ async fn pick_files() -> Result<Vec<std::path::PathBuf>> {
     Ok(files)
 }
 
-/// scrcpy over wireless debugging (already on for Shizuku). Uses an existing adb connection,
-/// else connects to the phone found via mDNS (same network only; first time: `adb pair`).
-async fn screen() -> Result<()> {
-    if !which("scrcpy") || !which("adb") {
-        bail!("install scrcpy + android-tools");
-    }
-    if adb_has_device().await? {
-        debug!("screen: adb already has a device");
-    } else {
-        let out = Command::new("adb")
-            .args(["mdns", "services"])
-            .output()
-            .await?;
-        let services = String::from_utf8_lossy(&out.stdout);
-        let target = parse_mdns_connect(&services).context(
-            "phone not found via mDNS: wireless debugging on? same network? first time: adb pair <ip:port> <code>",
-        )?;
-        let out = Command::new("adb")
-            .args(["connect", &target])
-            .output()
-            .await?;
-        let msg = String::from_utf8_lossy(&out.stdout);
-        if !msg.contains("connected") {
-            bail!("adb connect {target}: {}", msg.trim());
-        }
-        info!("screen: adb connected to {target}");
-    }
-    info!("screen: starting scrcpy");
-    let status = Command::new("scrcpy")
-        .args(["--stay-awake", "--turn-screen-off"])
-        .status()
-        .await?;
-    if !status.success() {
-        bail!("scrcpy exited with {status}");
-    }
-    Ok(())
-}
-
-async fn adb_has_device() -> Result<bool> {
-    let out = Command::new("adb").arg("devices").output().await?;
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .skip(1)
-        .any(|l| l.trim_end().ends_with("\tdevice")))
-}
-
-/// `adb mdns services` line: "<name>\t_adb-tls-connect._tcp\t192.168.1.5:37123"
-fn parse_mdns_connect(services: &str) -> Option<String> {
-    services
-        .lines()
-        .filter(|l| l.contains("_adb-tls-connect._tcp"))
-        .filter_map(|l| l.split_whitespace().last())
-        .find(|addr| addr.contains(':'))
-        .map(Into::into)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-
-    #[test]
-    fn parses_mdns() {
-        let s = "List of discovered mdns services\nadb-4A1B-xyz\t_adb-tls-pairing._tcp\t192.168.1.5:40001\nadb-4A1B-xyz\t_adb-tls-connect._tcp\t192.168.1.5:37123\n";
-        assert_eq!(parse_mdns_connect(s).as_deref(), Some("192.168.1.5:37123"));
-        assert_eq!(
-            parse_mdns_connect("List of discovered mdns services\n"),
-            None
-        );
-    }
 
     #[test]
     fn menu_labels_unique() {

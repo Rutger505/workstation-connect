@@ -147,13 +147,14 @@ restart. No file: upload off (one info line).
 - Object: `laptop/<hostname>/<YYYY-MM-DD>/<HHMMSS>-<reason>.log` (UTC), text/plain. Header (host,
   version, kernel, reason, time), then the user journal of `workstation-connect`, `workstation-connect-update` and
   `app-org.kde.kdeconnect.daemon@*` since the last successful upload (cursor in
-  `~/.local/state/workstation-connect/upload.cursor`; first time: last hour), plus best effort the system
+  `~/.local/state/workstation-connect/upload.cursor`; first time: last hour), the CLI action lines
+  (journal identifier `workstation-connect-cli`, own cursor), plus best effort the system
   journal of `bluetooth.service` and Bluetooth kernel lines (needs journal read access). Newest
   ~1 MB.
 - Reasons: `kde-restart` (kdeconnectd restarted or restart failed: watchdog or Bluetooth adapter back, below), `start` (daemon start, so also after an update), `link-ok` / `link-fail` (phone link
   connected / 3 connects failed in a row outside the 20 s after resume), `hotspot-ok` /
   `hotspot-fail` (hotspot join outcome), `update` (auto-update failed), `periodic` (every 10 min
-  while online, only with new lines), `selftest`. Triggers within 5 s become one upload.
+  while online, only with new lines), `selftest`, `action-fail` (menu/CLI action failed). Triggers within 5 s become one upload.
 - Failed upload: cursor stays, reason kept, retried at the next trigger or network reconnect.
 - The daemon logs KDE Connect changes (reachable, link types, loaded plugins, D-Bus errors) and its
   own KDE Connect actions, so input/notification/clipboard problems show up there too.
@@ -217,8 +218,14 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   3 s, usually under 1 s: `git ls-remote`, compare API only for a new main commit), e.g.
   `workstation-connect v12 · up to date` / `· newer version on GitHub (abc1234)` / `· update check failed`
   / `· daemon not running, update state unknown`. Picking it does nothing.
-- `screen`: scrcpy over wireless debugging (on anyway for Shizuku). Uses an existing adb connection,
-  else finds the phone via mDNS (same network). First time: `adb pair <ip:port> <code>`.
+- `screen`: scrcpy over wireless debugging (on anyway for Shizuku; Android keeps it on only while
+  the phone is on Wi-Fi, not while it runs the hotspot). Finding the phone, first that works: ready
+  adb device (stale/offline network entries dropped) → mDNS (same network) → last working ip:port
+  (`~/.local/state/workstation-connect/screen.json`) → phone's Tailscale IP + last port (no shared
+  LAN). Each address gets a 2 s TCP probe before `adb connect`. First time: `adb pair <ip:port> <code>`.
+- Actions (`menu`, `clip`, `send`, `browse`, `screen`) log to the journal (`workstation-connect-cli`)
+  as well as a terminal. Failure: error line, desktop notification (notify-send) with the reason,
+  log upload `action-fail` via the daemon.
 - `browse`: mounts the phone over sftp (kdeconnectd) and opens it with xdg-open.
 - `update`: clones/fetches main into `~/.cache/workstation-connect/src`, `cargo install --path … --force --locked --target-dir ~/.cache/workstation-connect/target` (kept build cache: only changed crates recompile), checks the installed `--build-commit` (hidden flag) matches the fetched commit, then restarts the daemon if active. One at a time (lock `~/.cache/workstation-connect/update.lock`). Menu runs it
   via `xdg-terminal-exec`, else `$TERMINAL -e`. `--version` shows `v<n>`: first-parent commits
