@@ -4,6 +4,7 @@ mod config;
 mod ctl;
 mod daemon;
 mod kde;
+mod kdebuild;
 mod logging;
 mod logic;
 mod logs;
@@ -68,6 +69,11 @@ enum Command {
         #[arg(long)]
         no_send: bool,
     },
+    /// Our patched kdeconnect build (pinned release + Bluetooth patch, own user unit).
+    Kdeconnect {
+        #[command(subcommand)]
+        action: KdeconnectAction,
+    },
     /// Store the write-only key for log uploads (~/.config/workstation-connect/logs.env).
     LogsKey { access: String, secret: String },
     /// Reinstall workstation-connect from GitHub main (cargo install), restart the daemon.
@@ -76,6 +82,14 @@ enum Command {
         #[arg(long, hide = true)]
         pause: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum KdeconnectAction {
+    /// Build + install in the foreground (prompts for sudo; FORCE=1 rebuilds even if current).
+    Build,
+    /// Print whether the build is current (exit 0), needs a rebuild (1) or isn't built (2).
+    Check,
 }
 
 impl Command {
@@ -94,6 +108,7 @@ impl Command {
             Command::Screen => "screen",
             Command::Setup => "setup",
             Command::Selftest { .. } => "selftest",
+            Command::Kdeconnect { .. } => "kdeconnect",
             Command::LogsKey { .. } => "logs-key",
             Command::Update { .. } => "update",
         }
@@ -159,6 +174,10 @@ async fn main() -> Result<()> {
             no_hotspot,
             no_send,
         } => selftest::run(no_hotspot, no_send).await,
+        Command::Kdeconnect { action } => match action {
+            KdeconnectAction::Build => kdebuild::cli_build().await,
+            KdeconnectAction::Check => kdebuild::cli_check().await,
+        },
         Command::LogsKey { access, secret } => logs::write_key(&access, &secret),
         cmd => {
             let req = match cmd {

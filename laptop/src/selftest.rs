@@ -353,10 +353,27 @@ async fn section_kde(want: Option<&str>) -> Vec<Step> {
     }
     steps.push(Step::pass("loaded plugins", None, info.plugins.join(", ")));
     steps.push(portal_step());
-    steps.push(match crate::kde::package_patched().await {
-        Some(true) => Step::pass("kdeconnect BT patch", None, "patched build installed"),
-        Some(false) => Step::fail("kdeconnect BT patch", None, crate::kde::PATCH_HINT),
-        None => Step::skip("kdeconnect BT patch", "pacman -Qi kdeconnect unavailable"),
+    let t = Instant::now();
+    let build = crate::kdebuild::check().await;
+    let exe = crate::kde::daemon_exe(&kde).await;
+    let (ok, detail) = patch_verdict(&build, &exe, &crate::kdebuild::prefix());
+    steps.push(if ok {
+        Step::pass("kdeconnect BT patch", Some(t), detail)
+    } else {
+        Step::fail("kdeconnect BT patch", Some(t), detail)
+    });
+    let t = Instant::now();
+    steps.push(match crate::kdebuild::arch_package().await {
+        Ok(None) => Step::pass("Arch kdeconnect package", Some(t), "not installed"),
+        Ok(Some(v)) => Step::fail(
+            "Arch kdeconnect package",
+            Some(t),
+            format!(
+                "kdeconnect {v} still installed (duplicate daemon/plugins): run \
+                 `workstation-connect kdeconnect build` in a terminal, it removes it"
+            ),
+        ),
+        Err(e) => Step::skip("Arch kdeconnect package", format!("{e:#}")),
     });
     if info.reachable {
         let t = Instant::now();
@@ -625,9 +642,87 @@ pub async fn run(no_hotspot: bool, no_send: bool) -> Result<()> {
     }
 }
 
+/// "kdeconnect BT patch": our build is current AND the running kdeconnectd (bus name owner) is it.
+fn patch_verdict(
+    build: &crate::kdebuild::BuildStatus,
+    exe: &Result<Option<std::path::PathBuf>>,
+    prefix: &std::path::Path,
+) -> (bool, String) {
+    use crate::kdebuild::BuildStatus as B;
+    let current = match build {
+        B::Current(m) => m,
+        B::NotBuilt(r) => return (false, format!("not built: {r}; {}", crate::kde::PATCH_HINT)),
+        B::NeedsRebuild(r) => {
+            return (
+                false,
+                format!(
+                    "needs rebuild: {r}; the daemon rebuilds automatically ({}), or {}",
+                    crate::kdebuild::BUILD_UNIT,
+                    crate::kde::PATCH_HINT
+                ),
+            );
+        }
+        B::Unknown(e) => return (false, format!("build status unknown: {e}")),
+    };
+    match exe {
+        Ok(None) => (
+            false,
+            format!(
+                "{current}, but org.kde.kdeconnect has no owner (kdeconnectd not running): \
+                 systemctl --user start {}",
+                crate::kde::UNIT
+            ),
+        ),
+        Ok(Some(exe)) => {
+            let replaced = exe.to_string_lossy().ends_with(" (deleted)");
+            if exe.starts_with(prefix) && !replaced {
+                (true, format!("{current}, running {}", exe.display()))
+            } else {
+                (
+                    false,
+                    format!(
+                        "{current}, but the running kdeconnectd is {}, not ours: \
+                         systemctl --user restart {}",
+                        exe.display(),
+                        crate::kde::UNIT
+                    ),
+                )
+            }
+        }
+        Err(e) => (
+            false,
+            format!("{current}, running kdeconnectd unknown: {e:#}"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_verdict_names_the_wrong_part() {
+        use crate::kdebuild::BuildStatus as B;
+        let prefix = std::path::Path::new("/h/.local/share/workstation-connect/kdeconnect");
+        let cur = B::Current("kdeconnect 26.08.3 current".into());
+        let ours = Ok(Some(prefix.join("bin/kdeconnectd")));
+        assert!(patch_verdict(&cur, &ours, prefix).0);
+        let (ok, d) = patch_verdict(&cur, &Ok(Some("/usr/bin/kdeconnectd".into())), prefix);
+        assert!(!ok && d.contains("/usr/bin/kdeconnectd") && d.contains("restart"));
+        let deleted = Ok(Some(prefix.join("bin/kdeconnectd (deleted)")));
+        assert!(!patch_verdict(&cur, &deleted, prefix).0);
+        let old = Ok(Some(std::path::PathBuf::from(format!(
+            "{}.old/bin/kdeconnectd",
+            prefix.display()
+        ))));
+        assert!(!patch_verdict(&cur, &old, prefix).0);
+        let (ok, d) = patch_verdict(&cur, &Ok(None), prefix);
+        assert!(!ok && d.contains("no owner"));
+        let (ok, d) = patch_verdict(&B::NeedsRebuild("qt6-base changed".into()), &ours, prefix);
+        assert!(!ok && d.contains("needs rebuild: qt6-base changed"));
+        let (ok, d) = patch_verdict(&B::NotBuilt("not built (/x)".into()), &ours, prefix);
+        assert!(!ok && d.starts_with("not built"));
+    }
 
     #[test]
     fn renders_report() {

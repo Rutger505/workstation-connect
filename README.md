@@ -65,10 +65,9 @@ link up while awake, reconnecting when it drops. Several laptops may be connecte
 
 **Laptop**
 ```
-sudo pacman -S kdeconnect   # engine; also: scrcpy android-tools zenity (optional actions)
-laptop/kdeconnect/build     # patched kdeconnect, see "kdeconnect patch"; again after every kdeconnect update
-systemctl --user start app-org.kde.kdeconnect.daemon@autostart.service   # not a bare kdeconnectd, see trackpad
+sudo pacman -S scrcpy android-tools zenity   # optional actions
 cargo install --git https://github.com/Rutger505/workstation-connect workstation-connect
+workstation-connect kdeconnect build   # engine: our patched kdeconnect, see "kdeconnect patch" (removes Arch's kdeconnect)
 mkdir -p ~/.config/workstation-connect ~/.config/systemd/user
 cp laptop/dist/config.example.toml ~/.config/workstation-connect/config.toml   # edit
 cp laptop/dist/workstation-connect.service ~/.config/systemd/user/
@@ -91,9 +90,8 @@ mkdir -p ~/.config/xdg-desktop-portal ~/.config/xdg-desktop-portal-luminous ~/.l
 printf '[preferred]\ndefault=hyprland;gtk\norg.freedesktop.impl.portal.RemoteDesktop=luminous\n' \
   > ~/.config/xdg-desktop-portal/hyprland-portals.conf
 echo '{"remote": ["org.kde.kdeconnect.daemon"]}' > ~/.config/xdg-desktop-portal-luminous/whitelist.json
-# start kdeconnectd in its app unit so the portal knows its app ID, also when D-Bus activates it
-printf '[D-BUS Service]\nName=org.kde.kdeconnect\nExec=/usr/bin/kdeconnectd\nSystemdService=app-org.kde.kdeconnect.daemon@autostart.service\n' \
-  > ~/.local/share/dbus-1/services/org.kde.kdeconnect.service
+# kdeconnectd runs in its app unit app-org.kde.kdeconnect.daemon@workstation-connect.service (portal app ID),
+# also when D-Bus activates it: `kdeconnect build` writes the unit + D-Bus activation file
 
 # KDE Connect over Tailscale: Tailscale up on both; ufw (Omarchy: default deny incoming) must let
 # KDE Connect in on tailscale0 (dev-env's workstation-connect install does this when ufw is there):
@@ -145,7 +143,8 @@ key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; li
 `WSCONNECT_LOGS_ACCESS_KEY=…`, `WSCONNECT_LOGS_SECRET_KEY=…`), used from the next upload on, no
 restart. No file: upload off (one info line).
 - Object: `laptop/<hostname>/<YYYY-MM-DD>/<HHMMSS>-<reason>.log` (UTC), text/plain. Header (host,
-  version, kernel, reason, time), then the user journal of `workstation-connect`, `workstation-connect-update` and
+  version, kernel, reason, time), then the user journal of `workstation-connect`, `workstation-connect-update`,
+  `workstation-connect-kdeconnect-build` and
   `app-org.kde.kdeconnect.daemon@*` since the last successful upload (cursor in
   `~/.local/state/workstation-connect/upload.cursor`; first time: last hour), plus best effort the system
   journal of `bluetooth.service` and Bluetooth kernel lines (needs journal read access). Newest
@@ -167,7 +166,7 @@ restart. No file: upload off (one info line).
 every call times out, pairing silently fails). Every kdeconnectd call has a 30 s timeout. The daemon
 probes it every 2 min (`selfId`, 5 s timeout; sooner, ≥30 s apart, when a KDE Connect call timed
 out), also while paused. Not on the bus = fine (D-Bus activation starts it). 2 hung probes in a row:
-logs its threads' kernel wait channels, `systemctl --user restart app-org.kde.kdeconnect.daemon@autostart.service`,
+logs its threads' kernel wait channels, `systemctl --user restart app-org.kde.kdeconnect.daemon@workstation-connect.service`,
 log upload; at most one restart per 10 min (skip logged once). Running outside that unit: no
 restart, error in the status. Status `kde_health`: `state` = `unknown | ok | not_running | hung`,
 `last_restart` (unix s), `restart_error`.
@@ -210,7 +209,7 @@ errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) a
 `latest` short commit, `error`; null before the first check or with an unknown build commit),
 `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null, see How it works).
 
-CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | setup | update | logs-key | selftest`.
+CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | setup | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
 - `pause`: auto hotspot off and KDE Connect fully off (all link providers); `resume` restores them.
 - `menu`: walker/fuzzel/wofi/rofi (dmenu mode), first found; override with `menu = [...]` in config.
   First line: installed version + update state from a fresh check (socket `check`, waits at most
@@ -250,10 +249,21 @@ Phone: see `WSCONNECT.md` in the app repo.
 **kdeconnect patch** (`laptop/kdeconnect/`): stock kdeconnectd runs a Bluetooth inquiry + SDP
 paging every 30 s even while the phone is linked over BT; on the MT7921 that steals radio time
 from the link (trackpad p90 ~0.5 s late). The patch skips discovery while any BT peer is linked
-(fine for one phone; a second BT peer isn't found meanwhile). `build` rebuilds Arch's current
-kdeconnect package with it (pkgrel `N.1`, Packager `workstation-connect …`), so Arch's next
-kdeconnect release replaces it unpatched: the daemon warns at start and `selftest` fails
-("kdeconnect BT patch") until `build` runs again. `DRY_RUN=1`: build to /tmp only.
-Compiles go through ccache (`~/.cache/workstation-connect/kdeconnect`, max 3G), unchanged
-files are reused across versions (26.08.2 → 26.08.3: 262/312 hits, 9 → 3 min); already
-patched current version → exits right away, `FORCE=1` rebuilds.
+(fine for one phone; a second BT peer isn't found meanwhile). `build` compiles the pinned
+kdeconnect-kde release (`pin`) + patch into `~/.local/share/workstation-connect/kdeconnect` (no pacman
+package, so Arch upgrades can't replace it; issue #3), writes the user unit
+`app-org.kde.kdeconnect.daemon@workstation-connect.service` + D-Bus activation file, removes Arch's
+`kdeconnect`. The recipe (pin, patch, deps, build, unit template) is embedded in `workstation-connect` and
+run from `~/.cache/workstation-connect/kdeconnect/recipe`, so a pin bump arrives with the auto-update.
+- `workstation-connect kdeconnect build`: foreground, prompts for sudo (missing deps, removing Arch's
+  package). Current → exits right away, `FORCE=1` rebuilds. `kdeconnect check`: exit 0 current, 1 needs
+  rebuild (recipe or qt6-base changed, unresolved library), 2 not built.
+- Daemon: checks at start + hourly; not current → warns, rebuilds in the transient user unit
+  `workstation-connect-kdeconnect-build` (Nice 15, idle IO, never prompts; log:
+  `journalctl --user -u workstation-connect-kdeconnect-build`), tooltip `kdeconnect build: …`. Failed (exit 3 =
+  sudo needed: run `kdeconnect build` in a terminal): retried after 24 h or when the reason changes (state
+  `~/.local/state/workstation-connect/kdeconnect-build.failed`).
+- `selftest` "kdeconnect BT patch": build current AND the bus owner of `org.kde.kdeconnect` runs from the
+  prefix; "Arch kdeconnect package" fails while Arch's is still installed.
+- Compiles go through ccache (`~/.cache/workstation-connect/kdeconnect`), unchanged files are reused
+  across versions.

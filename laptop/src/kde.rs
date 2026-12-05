@@ -15,8 +15,10 @@ const ROOT: &str = "/modules/kdeconnect";
 const CALL: Duration = Duration::from_secs(30);
 /// Health probe: a healthy kdeconnectd answers `selfId` in milliseconds.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// The user unit kdeconnectd must run in (xdg autostart + D-Bus activation override, README).
-pub const UNIT: &str = "app-org.kde.kdeconnect.daemon@autostart.service";
+/// The user unit kdeconnectd runs in: our own build's unit + D-Bus activation file, written by
+/// `laptop/kdeconnect/build` (`kdebuild`). Name must stay `app-org.kde.kdeconnect.daemon@*`
+/// (portal app id, trackpad whitelist).
+pub const UNIT: &str = "app-org.kde.kdeconnect.daemon@workstation-connect.service";
 /// systemctl calls (restart of a hung kdeconnectd: SIGTERM ends it, its main thread isn't needed).
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -25,51 +27,13 @@ const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
 /// commented out upstream). Plugin categories (`kdeconnect.plugin.*`) stay off: clipboard and
 /// notification content.
 pub const QT_LOGGING_RULES: &str = "kdeconnect.core.debug=true";
-/// Drop-in for the template, so it applies to the generated `@autostart` instance.
+/// Drop-in for the template dir, so it applies to every instance (ours: `@workstation-connect`).
 const DROPIN_DIR: &str = "systemd/user/app-org.kde.kdeconnect.daemon@.service.d";
 const DROPIN_FILE: &str = "workstation-connect-logging.conf";
 
-/// Packager marker of our patched kdeconnect build (`laptop/kdeconnect/build`).
-const PATCHED_MARKER: &str = "workstation-connect";
-/// Shown when the installed kdeconnect isn't our patched build.
-pub const PATCH_HINT: &str = "run laptop/kdeconnect/build in the workstation-connect checkout \
-     (Bluetooth discovery while linked lags the trackpad ~0.5 s)";
-
-/// Whether the installed kdeconnect is our patched build (no Bluetooth discovery while a
-/// peer is linked). `None`: not installed via pacman / pacman unavailable.
-pub async fn package_patched() -> Option<bool> {
-    let out = tokio::time::timeout(
-        SYSTEMCTL_TIMEOUT,
-        tokio::process::Command::new("pacman")
-            .args(["-Qi", "kdeconnect"])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    let out = match out {
-        Ok(Ok(o)) if o.status.success() => o,
-        Ok(Ok(o)) => {
-            debug!(status = %o.status, "pacman -Qi kdeconnect failed");
-            return None;
-        }
-        Ok(Err(e)) => {
-            debug!("pacman: {e}");
-            return None;
-        }
-        Err(_) => {
-            debug!("pacman -Qi kdeconnect timed out");
-            return None;
-        }
-    };
-    Some(packager_is_patched(&String::from_utf8_lossy(&out.stdout)))
-}
-
-fn packager_is_patched(qi: &str) -> bool {
-    qi.lines().any(|l| {
-        l.split_once(':')
-            .is_some_and(|(k, v)| k.trim() == "Packager" && v.contains(PATCHED_MARKER))
-    })
-}
+/// Shown when kdeconnect isn't our current patched build (`kdebuild`).
+pub const PATCH_HINT: &str = "run `workstation-connect kdeconnect build` \
+     (patched kdeconnect: Bluetooth discovery while linked lags the trackpad ~0.5 s)";
 
 /// kdeconnectd's state as seen by a probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +525,23 @@ impl Kde {
     }
 }
 
+/// Executable of the process owning kdeconnectd's bus name; None when the name has no owner.
+pub async fn daemon_exe(kde: &Kde) -> Result<Option<std::path::PathBuf>> {
+    let dbus = zbus::fdo::DBusProxy::new(&kde.conn)
+        .await
+        .context("org.freedesktop.DBus proxy")?;
+    let name = zbus::names::BusName::try_from(DEST).context("bus name")?;
+    let pid = match dbus.get_connection_unix_process_id(name).await {
+        Ok(pid) => pid,
+        Err(zbus::fdo::Error::NameHasNoOwner(_)) => return Ok(None),
+        Err(e) => return Err(e).context("GetConnectionUnixProcessID org.kde.kdeconnect"),
+    };
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .with_context(|| format!("/proc/{pid}/exe"))?;
+    debug!(pid, exe = %exe.display(), "kde connect: bus name owner");
+    Ok(Some(exe))
+}
+
 /// A kdeconnectd call ran into the [`CALL`] timeout (kdeconnectd possibly hung).
 pub fn timed_out(e: &anyhow::Error) -> bool {
     e.chain().any(|c| match c.downcast_ref::<zbus::Error>() {
@@ -569,7 +550,7 @@ pub fn timed_out(e: &anyhow::Error) -> bool {
     })
 }
 
-async fn systemctl(args: &[&str]) -> Result<(bool, String)> {
+pub(crate) async fn systemctl(args: &[&str]) -> Result<(bool, String)> {
     let out = tokio::time::timeout(
         SYSTEMCTL_TIMEOUT,
         tokio::process::Command::new("systemctl")
@@ -820,14 +801,6 @@ pub fn file_url(path: &std::path::Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn detects_patched_package() {
-        let ours = "Name            : kdeconnect\nPackager        : workstation-connect patched build <noreply@localhost>\n";
-        let arch = "Name            : kdeconnect\nPackager        : Antonio Rojas <arojas@archlinux.org>\n";
-        assert!(packager_is_patched(ours));
-        assert!(!packager_is_patched(arch));
-    }
 
     #[test]
     fn parses_providers() {
