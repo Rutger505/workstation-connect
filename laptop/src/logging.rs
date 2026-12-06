@@ -1,20 +1,26 @@
-//! tracing setup. Daemon: stdout → journal; CLI: stderr. Under systemd (JOURNAL_STREAM set) every
-//! line gets a `<N>` syslog priority prefix, so `journalctl -p warning` works.
-//! Filter: RUST_LOG, else config `log_level` (daemon only), else the default (daemon `info`, CLI
-//! `warn`, CLI under systemd e.g. the update unit `info`).
+//! tracing setup. Daemon: stdout → journal; CLI: stderr; actions: journal (CLI_IDENTIFIER) +
+//! stderr on a terminal. Under systemd (JOURNAL_STREAM set) every line gets a `<N>` syslog
+//! priority prefix, so `journalctl -p warning` works.
+//! Filter: RUST_LOG, else config `log_level` (daemon, action journal), else the default (daemon and
+//! action journal `info`, CLI `warn`, CLI under systemd e.g. the update unit `info`).
 
 use std::io::IsTerminal;
 use tracing::{Level, error, warn};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::fmt::{self, FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Daemon,
     Cli,
+    /// One-shot phone action (menu, clip, send, browse, screen): also logs to the journal.
+    Action,
 }
 
 const LEVELS: [&str; 6] = ["trace", "debug", "info", "warn", "error", "off"];
@@ -79,51 +85,114 @@ where
     }
 }
 
-/// Installs the global subscriber and a panic hook that logs through it. Returns the active
-/// filter (for the daemon's start line).
-pub fn init(kind: Kind, config_level: Option<&str>) -> String {
-    let (journal, terminal) = match kind {
-        Kind::Daemon => (
-            std::env::var_os("JOURNAL_STREAM").is_some() && !std::io::stdout().is_terminal(),
-            std::io::stdout().is_terminal(),
-        ),
-        Kind::Cli => (
-            std::env::var_os("JOURNAL_STREAM").is_some() && !std::io::stderr().is_terminal(),
-            std::io::stderr().is_terminal(),
-        ),
-    };
-    let default = match kind {
-        Kind::Daemon => "workstation_connect=info",
-        Kind::Cli if journal => "workstation_connect=info",
-        Kind::Cli => "workstation_connect=warn",
-    };
-    let config_level = config_level.filter(|_| kind == Kind::Daemon);
-    let env = std::env::var("RUST_LOG").ok();
-    let (wanted, source) = directives(env.as_deref(), config_level, default);
-    let (filter, active, bad) = match EnvFilter::try_new(&wanted) {
+/// Identifier of CLI action lines in the journal (`journalctl --user -t workstation-connect-cli`);
+/// the log upload reads them too.
+pub const CLI_IDENTIFIER: &str = "workstation-connect-cli";
+
+const JOURNAL_STDOUT: &str = "/run/systemd/journal/stdout";
+
+/// A journald stream like a unit's stdout (sd_journal_stream_fd(3) protocol): `<N>` level prefixes
+/// on, default priority info.
+fn journal_stream(identifier: &str) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::io::Write;
+    let s = std::os::unix::net::UnixStream::connect(JOURNAL_STDOUT)?;
+    s.shutdown(std::net::Shutdown::Read)?;
+    // A stuck journald must not hang the action.
+    s.set_write_timeout(Some(std::time::Duration::from_secs(1)))?;
+    (&s).write_all(format!("{identifier}\n\n6\n1\n0\n0\n0\n").as_bytes())?;
+    Ok(s)
+}
+
+/// EnvFilter from (directives, source), falling back to `default`: (filter, description, problem).
+fn build_filter(
+    (wanted, source): (String, &'static str),
+    default: &str,
+) -> (EnvFilter, String, Option<String>) {
+    match EnvFilter::try_new(&wanted) {
         Ok(f) => (f, format!("{wanted} ({source})"), None),
         Err(e) => (
             EnvFilter::new(default),
             format!("{default} (default)"),
             Some(format!("{source} {wanted:?}: {e}")),
         ),
+    }
+}
+
+/// Installs the global subscriber and a panic hook that logs through it. Returns the active
+/// filter (daemon: stdout; action: the journal one).
+///
+/// Action (menu, clip, send, browse, screen: started from waybar, binds, menus, so stderr goes
+/// nowhere): also into the journal as CLI_IDENTIFIER at `info` (RUST_LOG, config `log_level`);
+/// stderr only on a terminal (or when journald is unreachable), at the CLI default.
+pub fn init(kind: Kind, config_level: Option<&str>) -> String {
+    let env = std::env::var("RUST_LOG").ok();
+    let mut problems = Vec::new();
+    let journal = match kind {
+        Kind::Action => match journal_stream(CLI_IDENTIFIER) {
+            Ok(s) => Some(std::sync::Arc::new(s)),
+            Err(e) => {
+                problems.push(format!(
+                    "journal ({JOURNAL_STDOUT}) unreachable, stderr only: {e}"
+                ));
+                None
+            }
+        },
+        _ => None,
     };
-    let writer = match kind {
-        Kind::Daemon => BoxMakeWriter::new(std::io::stdout),
-        Kind::Cli => BoxMakeWriter::new(std::io::stderr),
+    let stdio_terminal = match kind {
+        Kind::Daemon => std::io::stdout().is_terminal(),
+        Kind::Cli | Kind::Action => std::io::stderr().is_terminal(),
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(writer)
-        .with_ansi(terminal)
-        .event_format(Priority {
-            // journald adds timestamps; the CLI doesn't need them
-            inner: fmt::format().without_time(),
-            journal,
-        })
+    let stdio_journal = std::env::var_os("JOURNAL_STREAM").is_some() && !stdio_terminal;
+    let stdio_default = match kind {
+        Kind::Cli | Kind::Action if !stdio_journal => "workstation_connect=warn",
+        _ => "workstation_connect=info",
+    };
+    let stdio_config = config_level.filter(|_| kind == Kind::Daemon);
+    let want_stdio = kind != Kind::Action || stdio_terminal || journal.is_none();
+    let mut active = String::new();
+    let stdio = want_stdio.then(|| {
+        let (filter, desc, bad) = build_filter(
+            directives(env.as_deref(), stdio_config, stdio_default),
+            stdio_default,
+        );
+        problems.extend(bad);
+        active = desc;
+        let writer = match kind {
+            Kind::Daemon => BoxMakeWriter::new(std::io::stdout),
+            Kind::Cli | Kind::Action => BoxMakeWriter::new(std::io::stderr),
+        };
+        fmt::layer()
+            .with_writer(writer)
+            .with_ansi(stdio_terminal)
+            .event_format(Priority {
+                // journald adds timestamps; the CLI doesn't need them
+                inner: fmt::format().without_time(),
+                journal: stdio_journal,
+            })
+            .with_filter(filter)
+    });
+    let journal = journal.map(|stream| {
+        let default = "workstation_connect=info";
+        let (filter, desc, bad) =
+            build_filter(directives(env.as_deref(), config_level, default), default);
+        problems.extend(bad);
+        active = desc;
+        fmt::layer()
+            .with_writer(stream)
+            .with_ansi(false)
+            .event_format(Priority {
+                inner: fmt::format().without_time(),
+                journal: true,
+            })
+            .with_filter(filter)
+    });
+    tracing_subscriber::registry()
+        .with(stdio)
+        .with(journal)
         .init();
-    if let Some(b) = bad {
-        warn!("invalid log filter, using the default: {b}");
+    for p in problems {
+        warn!("logging: {p}");
     }
     std::panic::set_hook(Box::new(|info| {
         let msg = info

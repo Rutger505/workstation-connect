@@ -1,6 +1,6 @@
 //! Log upload to a private S3 bucket (SeaweedFS on cdn.rutgerpronk.com, path-style, SigV4):
-//! the daemon's journal since the last successful upload (+ workstation-connect-update, kdeconnectd and
-//! best effort the system's Bluetooth lines), so debugging needs no log collecting by hand.
+//! the daemon's journal since the last successful upload (+ workstation-connect-update, kdeconnectd,
+//! CLI actions and best effort the system's Bluetooth lines), so debugging needs no log collecting by hand.
 //! Key: write-only, from ~/.config/workstation-connect/logs.env (never in the repo); missing
 //! file = upload off.
 
@@ -39,10 +39,12 @@ pub enum Reason {
     Selftest,
     /// kdeconnectd restarted (or tried): hung (watchdog), or the Bluetooth adapter came back.
     KdeRestart,
+    /// A CLI/menu action (clip, send, browse, screen) failed.
+    ActionFail,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 9] = [
+    pub const ALL: [Reason; 10] = [
         Reason::Periodic,
         Reason::LinkOk,
         Reason::LinkFail,
@@ -52,6 +54,7 @@ impl Reason {
         Reason::Start,
         Reason::Selftest,
         Reason::KdeRestart,
+        Reason::ActionFail,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -65,6 +68,7 @@ impl Reason {
             Reason::Start => "start",
             Reason::Selftest => "selftest",
             Reason::KdeRestart => "kde-restart",
+            Reason::ActionFail => "action-fail",
         }
     }
 
@@ -79,6 +83,22 @@ pub fn env_path() -> PathBuf {
 
 fn cursor_path() -> PathBuf {
     crate::config::state_dir().join("upload.cursor")
+}
+
+/// Own cursor for the CLI action lines: a separate journalctl query (`-u` and `-t` would AND).
+fn cli_cursor_path() -> PathBuf {
+    crate::config::state_dir().join("upload-cli.cursor")
+}
+
+fn read_cursor(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            warn!("log upload: read {}: {e}: starting fresh", path.display());
+            None
+        }
+    }
 }
 
 /// `KEY=value` lines (optional quotes, `export`, comments).
@@ -273,20 +293,34 @@ async fn run(cmd: &mut Command) -> Result<(bool, String, String)> {
 /// priority filter on purpose: kdeconnectd's lifecycle lines (QT_LOGGING_RULES drop-in from
 /// `setup`) are Qt debug messages, journal priority 7.
 async fn user_journal(cursor: Option<&str>) -> Result<(String, Option<String>)> {
+    journal_after(
+        &[
+            "-u",
+            "workstation-connect",
+            "-u",
+            crate::update::UNIT,
+            // TRANSITIONAL: pre-rename unit names (remove with src/bin/wsconnect.rs).
+            "-u",
+            "wsconnect",
+            "-u",
+            "wsconnect-update",
+            "-u",
+            "app-org.kde.kdeconnect.daemon@*",
+        ],
+        cursor,
+    )
+    .await
+}
+
+/// CLI action lines (logging.rs CLI_IDENTIFIER) after `cursor`.
+async fn cli_journal(cursor: Option<&str>) -> Result<(String, Option<String>)> {
+    journal_after(&["-t", crate::logging::CLI_IDENTIFIER], cursor).await
+}
+
+/// `journalctl --user <matches>` after `cursor` (none: the last hour), with the new cursor.
+async fn journal_after(matches: &[&str], cursor: Option<&str>) -> Result<(String, Option<String>)> {
     let mut cmd = Command::new("journalctl");
-    cmd.args([
-        "--user",
-        "-u",
-        "workstation-connect",
-        "-u",
-        crate::update::UNIT,
-        // TRANSITIONAL: pre-rename unit names (remove with src/bin/wsconnect.rs).
-        "-u",
-        "wsconnect",
-        "-u",
-        "wsconnect-update",
-        "-u",
-        "app-org.kde.kdeconnect.daemon@*",
+    cmd.arg("--user").args(matches).args([
         "-o",
         "short-precise",
         "--no-pager",
@@ -339,20 +373,15 @@ async fn system_journal(since: &str) -> String {
 
 struct Payload {
     body: String,
-    cursor: Option<String>,
+    /// (file, cursor) to save after a successful PUT.
+    cursors: Vec<(PathBuf, String)>,
     new_lines: bool,
 }
 
 async fn build(reasons: &[Reason], extra: Option<&str>, now: u64) -> Result<Payload> {
     let path = cursor_path();
-    let saved = match std::fs::read_to_string(&path) {
-        Ok(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            warn!("log upload: read {}: {e}: starting fresh", path.display());
-            None
-        }
-    };
+    let saved = read_cursor(&path);
+    let cli_saved = read_cursor(&cli_cursor_path());
     // Cursor file mtime = last successful upload: the system journal starts there.
     let since = std::fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -369,11 +398,27 @@ async fn build(reasons: &[Reason], extra: Option<&str>, now: u64) -> Result<Payl
         }
         Err(e) => return Err(e),
     };
-    let new_lines = has_new_lines(&user);
+    // Best effort: a broken CLI query must not stop the daemon's upload.
+    let (cli, cli_cursor) = match cli_journal(cli_saved.as_deref()).await {
+        Ok(j) => j,
+        Err(e) if cli_saved.is_some() => {
+            warn!("log upload: CLI lines: {e:#}: reading the last hour instead");
+            cli_journal(None).await.unwrap_or_else(|e| {
+                warn!("log upload: CLI lines: {e:#}");
+                (format!("(journalctl failed: {e:#})\n"), None)
+            })
+        }
+        Err(e) => {
+            warn!("log upload: CLI lines: {e:#}");
+            (format!("(journalctl failed: {e:#})\n"), None)
+        }
+    };
+    let new_lines = has_new_lines(&user) || has_new_lines(&cli);
     let system = system_journal(&since).await;
     debug!(
         cursor = saved.is_some(),
         user_bytes = user.len(),
+        cli_bytes = cli.len(),
         system_bytes = system.len(),
         new_lines,
         "log upload: journal read"
@@ -399,11 +444,18 @@ async fn build(reasons: &[Reason], extra: Option<&str>, now: u64) -> Result<Payl
             head.push('\n');
         }
     }
-    let logs = format!("\n===== user journal =====\n{user}{system}");
+    let logs = format!(
+        "\n===== user journal =====\n{user}\n===== CLI actions ({}) =====\n{cli}{system}",
+        crate::logging::CLI_IDENTIFIER
+    );
     let room = MAX_BODY.saturating_sub(head.len()).max(64 * 1024);
+    let cursors = [(path, cursor), (cli_cursor_path(), cli_cursor)]
+        .into_iter()
+        .filter_map(|(p, c)| Some((p, c?)))
+        .collect();
     Ok(Payload {
         body: head + &tail(&logs, room),
-        cursor,
+        cursors,
         new_lines,
     })
 }
@@ -487,11 +539,11 @@ pub async fn upload(reasons: &[Reason], extra: Option<&str>) -> Result<Option<St
         .await
         .context("upload task")??;
     let elapsed_ms = t.elapsed().as_millis() as u64;
-    if let Some(c) = p.cursor {
+    for (path, c) in p.cursors {
         let res = std::fs::create_dir_all(crate::config::state_dir())
-            .and_then(|()| std::fs::write(cursor_path(), c));
+            .and_then(|()| std::fs::write(&path, c));
         if let Err(e) = res {
-            warn!("log upload: write {}: {e}", cursor_path().display());
+            warn!("log upload: write {}: {e}", path.display());
         }
     }
     // debug, not info: an info line per upload would be "new lines" for the next periodic one.
