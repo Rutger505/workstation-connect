@@ -4,7 +4,7 @@ Phone ↔ laptop link for a Pixel 9 and an Arch/Hyprland laptop.
 
 - Phone app: [Rutger505/workstation-connect-android](https://github.com/Rutger505/workstation-connect-android),
   a KDE Connect Android fork (GPL) with its own home screen, auto hotspot (Bluetooth RFCOMM server +
-  Shizuku tethering) and a trackpad with volume keys as mouse buttons.
+  Shizuku tethering) and a trackpad with volume keys as mouse buttons plus a keyboard button (phone keyboard types into the focused laptop field).
 - `laptop/`: `workstation-connect`, Rust daemon (NetworkManager watch, Bluetooth trigger) + CLI + waybar module +
   action menu. Uses headless `kdeconnectd` over D-Bus as the engine for notifications, clipboard,
   files and pairing.
@@ -21,7 +21,7 @@ Phone ↔ laptop link for a Pixel 9 and an Arch/Hyprland laptop.
 3. Hotspot connection drops: phone off, back to step 1.
 4. Every 60 s the laptop checks for a saved Wi-Fi in range. Each one gets one try per session; if it
    has internet the phone is turned off, otherwise back to the hotspot.
-5. Suspend or pause (waybar click): phone off. Laptop gone for 3 min (Bluetooth link lost): the phone turns
+5. Suspend or pause (menu): phone off. Laptop gone for 3 min (Bluetooth link lost): the phone turns
    itself off.
 
 **KDE Connect over Tailscale**: without a shared LAN (eduroam client isolation, school Wi-Fi with the
@@ -109,8 +109,7 @@ journalctl --user -fu workstation-connect
 "custom/phone": {
   "exec": "workstation-connect waybar",
   "return-type": "json",
-  "on-click": "workstation-connect toggle",
-  "on-click-right": "workstation-connect menu"
+  "on-click": "workstation-connect menu"
 }
 ```
 Phone battery/signal come from the Bluetooth link when in reach, else from KDE Connect.
