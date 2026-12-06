@@ -1,7 +1,8 @@
 //! Our own kdeconnect build (`laptop/kdeconnect`, issue #3). The recipe (pin, patch, deps, build
 //! script, unit template) is embedded in the binary, so a pin/patch change reaches the laptop with
 //! the auto-update. It is written to ~/.cache/workstation-connect/kdeconnect/recipe and run from
-//! there: the script's recipe hash covers the files in its own dir.
+//! there: the script's recipe hash covers the files in its own dir (not the unit template: a unit change
+//! only makes `--check` report the files outdated, the no-op build rewrites them).
 //! `build --check` = status. The daemon rebuilds automatically in a transient user unit
 //! ([`BUILD_UNIT`], outside its cgroup: an auto-update restarts the daemon mid-build), at most once
 //! per check reason per [`RETRY_AFTER`] when it fails.

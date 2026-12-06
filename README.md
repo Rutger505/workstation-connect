@@ -259,11 +259,14 @@ from the link (trackpad p90 ~0.5 s late). The patch skips discovery while any BT
 kdeconnect-kde release (`pin`) + patch into `~/.local/share/workstation-connect/kdeconnect` (no pacman
 package, so Arch upgrades can't replace it; issue #3), writes the user unit
 `app-org.kde.kdeconnect.daemon@workstation-connect.service` + D-Bus activation file, removes Arch's
-`kdeconnect`. The recipe (pin, patch, deps, build, unit template) is embedded in `workstation-connect` and
+`kdeconnect`. That unit is `PartOf=workstation-connect.service`: `systemctl --user restart workstation-connect`
+(also auto-update, crash restart) restarts kdeconnectd too, a stop stops it; D-Bus activation starts it again
+when the daemon calls it. The recipe (pin, patch, deps, build, unit template) is embedded in `workstation-connect` and
 run from `~/.cache/workstation-connect/kdeconnect/recipe`, so a pin bump arrives with the auto-update.
 - `workstation-connect kdeconnect build`: foreground, prompts for sudo (missing deps, removing Arch's
   package). Current → exits right away, `FORCE=1` rebuilds. `kdeconnect check`: exit 0 current, 1 needs
-  rebuild (recipe or qt6-base changed, unresolved library), 2 not built.
+  rebuild (recipe or qt6-base changed, unresolved library; or only unit/D-Bus file outdated: the no-op
+  build rewrites them, no compile), 2 not built.
 - Daemon: checks at start + hourly; not current → warns, rebuilds in the transient user unit
   `workstation-connect-kdeconnect-build` (Nice 15, idle IO, never prompts; log:
   `journalctl --user -u workstation-connect-kdeconnect-build`), tooltip `kdeconnect build: …`. Failed (exit 3 =

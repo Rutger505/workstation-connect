@@ -1,9 +1,13 @@
 # Written by workstation-connect's laptop/kdeconnect/build; edits are overwritten.
 # Name must stay app-org.kde.kdeconnect.daemon@*.service: xdg-desktop-portal (luminous)
 # derives the app id org.kde.kdeconnect.daemon from it (trackpad whitelist).
+# PartOf workstation-connect.service: its stop/restart (also auto-update) takes kdeconnectd along;
+# started again by D-Bus activation once the daemon calls it. No Wants= the other way: at login
+# workstation-connect runs before the graphical session, kdeconnectd needs its environment.
 [Unit]
 Description=KDE Connect daemon (workstation-connect build)
 PartOf=graphical-session.target
+PartOf=workstation-connect.service
 After=graphical-session.target
 
 [Service]
