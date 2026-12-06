@@ -58,6 +58,8 @@ pub struct Status {
     pub update_check: Option<crate::update::Check>,
     /// kdeconnectd watchdog.
     pub kde_health: KdeHealth,
+    /// Our kdeconnect build needs a rebuild / is rebuilding (None: current or unknown).
+    pub kde_build: Option<String>,
     pub tailscale: TailscaleStatus,
 }
 
@@ -227,6 +229,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
             last_restart: None,
             restart_error: None,
         },
+        kde_build: None,
         tailscale: TailscaleStatus::default(),
     });
     let (check_now, check_requests) = tokio::sync::mpsc::channel(16);
@@ -250,14 +253,6 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
         crate::update::VERSION_LONG
     );
     debug!(socket = %socket_path().display(), "tasks starting");
-    match crate::kde::package_patched().await {
-        Some(true) => debug!("kdeconnect: patched build installed"),
-        Some(false) => warn!(
-            "kdeconnect is not the patched build: {}",
-            crate::kde::PATCH_HINT
-        ),
-        None => debug!("kdeconnect package state unknown"),
-    }
     ctx.uploader.trigger(Reason::Start);
 
     // Mirror the phone link into the status.
@@ -295,6 +290,11 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     tokio::spawn(link_events(ctx.clone()));
     tokio::spawn(periodic_upload(ctx.clone()));
     tokio::spawn(kde_watch(ctx.clone()));
+    let c = ctx.clone();
+    tokio::spawn(
+        async move { crate::kdebuild::watch(|b| c.set(|s| s.kde_build = b)).await }
+            .instrument(info_span!("kdeconnect_build")),
+    );
     tokio::spawn(kde_watchdog(ctx.clone()).instrument(info_span!("kde_watchdog")));
     tokio::spawn(bt_adapter_watch(ctx.clone()).instrument(info_span!("bt_adapter")));
     tokio::spawn(reconnect_watch(ctx.clone(), reconnected));

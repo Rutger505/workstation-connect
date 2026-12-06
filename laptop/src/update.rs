@@ -589,7 +589,7 @@ pub async fn run(pause: bool) -> Result<()> {
 /// target dir reused the old workstation-connect build after a new commit (git sources aren't fingerprinted
 /// by content), so update builds a local clone with `--path`: mtime fingerprints catch every change.
 /// Safe to delete (next update is a full build again).
-fn cache_dir() -> std::path::PathBuf {
+pub(crate) fn cache_dir() -> std::path::PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {

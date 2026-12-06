@@ -1,122 +1,275 @@
 #!/usr/bin/env bash
-# Builds + installs Arch's kdeconnect with bluetooth-no-discovery-while-linked.patch.
-# Run again after every kdeconnect update from pacman (selftest / daemon log say when).
-# Compiles go through ccache (cache in ~/.cache/workstation-connect/kdeconnect): unchanged
-# source files are reused across kdeconnect versions; Qt/KF6/gcc updates recompile what they touch.
-# Asks for sudo up front; built package kept in the cache, so a failed install reruns without rebuilding.
-# DRY_RUN=1: build only, don't install. FORCE=1: rebuild even if this version is already patched.
+# Builds kdeconnect-kde (./pin) + bluetooth-no-discovery-while-linked.patch into
+# ${XDG_DATA_HOME:-~/.local/share}/workstation-connect/kdeconnect, owned by workstation-connect (no pacman
+# package). Installs missing ./deps via pacman, writes + restarts the user unit
+# app-org.kde.kdeconnect.daemon@workstation-connect.service (+ D-Bus activation file), removes Arch's kdeconnect.
+# No-op when current (stamp recipe matches, libs resolve, qt6-base unchanged). ccache + sources in
+# ~/.cache/workstation-connect/kdeconnect. A failed build never touches the working install.
+# FORCE=1: rebuild even if current. NONINTERACTIVE=1 (or no tty): never prompt, sudo -n only.
+# NO_UNIT=1: skip the systemd/D-Bus part. --check: only report (exit 0 current, 1 needs rebuild + reason
+# on stderr, 2 not built). --install-units: only write unit/D-Bus/autostart files.
+# Exit: 0 ok, 1 error, 3 sudo needed but not interactive (message says what to run).
 set -euo pipefail
 
-here="$(cd "$(dirname "$0")" && pwd)"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 patch="$here/bluetooth-no-discovery-while-linked.patch"
-marker="workstation-connect"   # Packager field; kde.rs checks for it
+unit_tmpl="$here/kdeconnectd.service"
+# shellcheck source=pin
+source "$here/pin"
+: "${KDECONNECT_VERSION:?pin}" "${KDECONNECT_SHA256:?pin}"
+
+prefix="${XDG_DATA_HOME:-$HOME/.local/share}/workstation-connect/kdeconnect"
+stamp="$prefix/workstation-connect-build"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/workstation-connect/kdeconnect"
+unit="app-org.kde.kdeconnect.daemon@workstation-connect.service"
+old_unit="app-org.kde.kdeconnect.daemon@autostart.service"
+unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
+dbus_file="${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services/org.kde.kdeconnect.service"
+autostart_file="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/org.kde.kdeconnect.daemon.desktop"
+# kdeconnect-kde links Qt6::GuiPrivate (mousepad, notifications, shareinputdevices, declarativeplugin):
+# private Qt API has no ABI promise, so every qt6-base version change needs a rebuild.
+qt_private_api=1
+
 log() { printf 'kdeconnect-build: %s\n' "$*" >&2; }
+die() { log "error: $*"; exit 1; }
 
-ver="$(pacman -Si kdeconnect | sed -n 's/^Version *: //p' | head -1)"
-[[ -n "$ver" ]] || { log "kdeconnect not found in sync db"; exit 1; }
-tag="${ver/:/-}"
-
-installed="$(pacman -Q kdeconnect 2>/dev/null | cut -d' ' -f2 || true)"
-if [[ "$installed" == "$ver.1" && "${FORCE:-}" != 1 && "${DRY_RUN:-}" != 1 ]] \
-  && pacman -Qi kdeconnect | grep -q "^Packager *: $marker"; then
-  log "patched kdeconnect $installed already installed, nothing to do (FORCE=1 rebuilds)"
-  exit 0
-fi
-log "building kdeconnect $ver (packaging tag $tag, installed: ${installed:-none})"
-
-mkdir -p "$cache/sources" "$cache/ccache" "$cache/pkg"
-exec 9>"$cache/lock"
-flock -n 9 || { log "another build is running ($cache/lock)"; exit 1; }
-
-# Built packages are kept in $cache/pkg: a failed install (e.g. sudo prompt timed out) never costs a rebuild.
-pkgfile() { find "$cache/pkg" -maxdepth 1 -name "kdeconnect-${ver}.1-*.pkg.tar.*" ! -name '*-debug-*' | head -1; }
-install_pkg() {
-  local pkg="$1"
-  log "installing $(basename "$pkg")"
-  if ! sudo pacman -U --noconfirm "$pkg"; then
-    log "error: install failed; built package kept, rerun this script (no rebuild) or: sudo pacman -U $pkg"
-    exit 1
-  fi
-  log "installed; restarting kdeconnectd"
-  systemctl --user restart app-org.kde.kdeconnect.daemon@autostart.service
+mapfile -t deps < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$here/deps")
+recipe() { cat "$here/pin" "$patch" "$here/deps" "$here/build" "$unit_tmpl" | sha256sum | cut -d' ' -f1; }
+pkgver() { pacman -Q "$1" 2>/dev/null | cut -d' ' -f2 || true; }
+# Comparable qt6-base version: upstream version (private API) or major.minor; pkgrel never counts.
+qt_key() {
+  local v="${1%-*}"
+  if [[ "$qt_private_api" == 1 ]]; then echo "$v"; else cut -d. -f1,2 <<<"$v"; fi
 }
-if [[ "${DRY_RUN:-}" != 1 && "${FORCE:-}" != 1 && -n "$(pkgfile)" ]]; then
-  log "patched package for $ver already built, skipping build"
-  install_pkg "$(pkgfile)"
+stamp_get() { sed -n "s/^$1=//p" "$stamp" 2>/dev/null | head -1; }
+interactive() { [[ "${NONINTERACTIVE:-}" != 1 && -t 0 ]]; }
+user_session() { systemctl --user show-environment >/dev/null 2>&1; }
+
+# First ELF under $1 (bin, lib, libexec) with an unresolved library, as "file: lib"; empty if none.
+# Extra args = env for ldd (staging check: LD_LIBRARY_PATH beats the RUNPATH pointing at the live prefix).
+broken_elf() {
+  local root="$1" f magic missing; shift
+  while IFS= read -r -d '' f; do
+    LC_ALL=C IFS= read -r -n4 -d '' magic <"$f" || true
+    [[ "$magic" == $'\x7fELF' ]] || continue
+    missing="$(env "$@" ldd "$f" 2>/dev/null | awk '/not found/{print $1; exit}')"
+    [[ -z "$missing" ]] || { echo "${f#"$root"/}: $missing"; return; }
+  done < <(find "$root/bin" "$root/lib" "$root/libexec" -type f -print0 2>/dev/null)
+}
+
+# Sets $reason; 0 current, 1 needs rebuild, 2 not built.
+status() {
+  [[ -f "$stamp" && -x "$prefix/bin/kdeconnectd" ]] || { reason="not built ($prefix)"; return 2; }
+  [[ "$(stamp_get recipe)" == "$(recipe)" ]] \
+    || { reason="recipe changed (built $(stamp_get version), pin $KDECONNECT_VERSION; pin/patch/deps/build/unit)"; return 1; }
+  local qt_built qt_now bad
+  qt_built="$(stamp_get qt6_base)" qt_now="$(pkgver qt6-base)"
+  [[ "$(qt_key "$qt_built")" == "$(qt_key "$qt_now")" ]] \
+    || { reason="qt6-base changed: built against $qt_built, now ${qt_now:-not installed}"; return 1; }
+  bad="$(broken_elf "$prefix")"
+  [[ -z "$bad" ]] || { reason="unresolved library: $bad"; return 1; }
+  reason="kdeconnect $(stamp_get version) current"
+  return 0
+}
+
+# sudo that never hangs: prompts only when interactive, else sudo -n or exit 3 with the command to run.
+SUDO=()
+need_sudo() {
+  [[ ${#SUDO[@]} -gt 0 ]] && return
+  if interactive; then SUDO=(sudo); sudo -v; return; fi
+  if sudo -n true 2>/dev/null; then SUDO=(sudo -n); return; fi
+  log "error: sudo needed but not interactive (NONINTERACTIVE=1 or no tty); run in a terminal: $*"
+  exit 3
+}
+
+write_if_changed() { # path content; returns 0 if written
+  [[ -f "$1" && "$(cat "$1")" == "$2" ]] && return 1
+  mkdir -p "$(dirname "$1")"
+  printf '%s\n' "$2" >"$1.tmp" && mv "$1.tmp" "$1"
+  log "wrote $1"
+}
+
+# Unit + D-Bus activation + hidden Arch autostart; systemctl only with a user session.
+install_units() {
+  local tmpl changed=0
+  tmpl="$(cat "$unit_tmpl")"
+  write_if_changed "$unit_file" "${tmpl//@PREFIX@/$prefix}" && changed=1
+  write_if_changed "$dbus_file" "# Written by workstation-connect's laptop/kdeconnect/build; edits are overwritten.
+[D-BUS Service]
+Name=org.kde.kdeconnect
+Exec=$prefix/bin/kdeconnectd
+SystemdService=$unit" && changed=1
+  # Arch package's autostart (would start a second, unpatched daemon if reinstalled).
+  write_if_changed "$autostart_file" $'[Desktop Entry]\nHidden=true' || true
+  if ! user_session; then
+    log "no systemd user session: files written, skipping daemon-reload/enable"
+    return
+  fi
+  if [[ "$changed" == 1 ]]; then
+    systemctl --user daemon-reload
+    log "systemd user daemon reloaded"
+  fi
+  if ! systemctl --user is-enabled -q "$unit" 2>/dev/null; then
+    systemctl --user enable -q "$unit"
+    log "enabled $unit"
+  fi
+}
+
+stop_old_unit() {
+  user_session || return 0
+  if systemctl --user is-active -q "$old_unit" 2>/dev/null; then
+    if systemctl --user stop "$old_unit"; then log "stopped old $old_unit"; else log "warn: stopping $old_unit failed"; fi
+  fi
+  # Generated from the Arch autostart file (hidden now), so usually nothing to disable.
+  if systemctl --user is-enabled -q "$old_unit" 2>/dev/null; then
+    if systemctl --user disable -q "$old_unit"; then log "disabled old $old_unit"; else log "warn: disabling $old_unit failed"; fi
+  fi
+}
+
+remove_arch_pkg() {
+  local ver asdeps
+  ver="$(pkgver kdeconnect)"
+  [[ -n "$ver" ]] || return 0
+  if ! interactive; then
+    log "warn: Arch kdeconnect $ver still installed (duplicate plugins/daemon); run: sudo pacman -D --asexplicit ${deps[*]} && sudo pacman -R kdeconnect"
+    return 0
+  fi
+  need_sudo pacman -R kdeconnect
+  # Deps pulled in by the package would become orphans once it's gone.
+  mapfile -t asdeps < <(pacman -Qdq "${deps[@]}" 2>/dev/null || true)
+  if [[ ${#asdeps[@]} -gt 0 ]]; then
+    "${SUDO[@]}" pacman -D --asexplicit "${asdeps[@]}" >/dev/null
+    log "marked ${#asdeps[@]} dependency package(s) explicit: ${asdeps[*]}"
+  fi
+  "${SUDO[@]}" pacman -R --noconfirm kdeconnect
+  log "removed Arch kdeconnect $ver"
+}
+
+# After install/no-op: units in place, old daemon gone, ours (re)started.
+activate() { # restart: 1 after a new build
+  if [[ "${NO_UNIT:-}" == 1 ]]; then log "NO_UNIT=1: skipping systemd/D-Bus setup"; return; fi
+  if ! user_session; then log "no systemd user session: skipping systemd/D-Bus setup"; return; fi
+  stop_old_unit
+  remove_arch_pkg
+  install_units
+  if ! systemctl --user is-active -q graphical-session.target; then
+    log "graphical-session.target not active: $unit starts with the next graphical session"
+  elif [[ "$1" == 1 ]] || ! systemctl --user is-active -q "$unit"; then
+    systemctl --user restart "$unit"
+    log "restarted $unit"
+  fi
+}
+
+case "${1:-}" in
+  --check)
+    rc=0; status || rc=$?
+    log "$reason"
+    exit "$rc"
+    ;;
+  --install-units) install_units; exit 0 ;;
+  "") ;;
+  *) die "unknown argument: $1 (--check, --install-units)" ;;
+esac
+
+rc=0; status || rc=$?
+if [[ "$rc" == 0 && "${FORCE:-}" != 1 ]]; then
+  log "$reason, nothing to build (FORCE=1 rebuilds)"
+  activate 0
   exit 0
 fi
-# Ask for sudo now (deps + install need it), not after a 15 min build; keep it alive meanwhile.
-if [[ "${DRY_RUN:-}" != 1 ]]; then
-  sudo -v
+log "building kdeconnect $KDECONNECT_VERSION: ${FORCE:+FORCE=$FORCE, }$reason"
+
+mkdir -p "$cache/sources" "$cache/ccache"
+exec 9>"$cache/lock"
+flock -n 9 || die "another build is running ($cache/lock)"
+[[ -d "$cache/pkg" ]] && { rm -rf "$cache/pkg"; log "removed obsolete pacman package cache $cache/pkg"; }
+
+mapfile -t missing < <(pacman -T "${deps[@]}" || true)
+if [[ ${#missing[@]} -gt 0 ]]; then
+  log "installing ${#missing[@]} missing dependency package(s): ${missing[*]}"
+  need_sudo pacman -S --needed --asexplicit "${missing[@]}"
+  "${SUDO[@]}" pacman -S --needed --asexplicit --noconfirm "${missing[@]}"
+else
+  log "all ${#deps[@]} dependency packages installed"
+fi
+# Interactive + Arch package to remove after a long build: keep the sudo timestamp alive meanwhile.
+if [[ -n "$(pkgver kdeconnect)" ]] && interactive && [[ "${NO_UNIT:-}" != 1 ]]; then
+  need_sudo pacman -R kdeconnect
   ( while sleep 50; do sudo -n -v 2>/dev/null || exit; done ) &
   sudo_keepalive=$!
 fi
 
-if ! command -v ccache >/dev/null; then
-  log "installing ccache"
-  sudo pacman -S --needed --noconfirm ccache
+tarball="$cache/sources/kdeconnect-kde-$KDECONNECT_VERSION.tar.xz"
+if [[ -f "$tarball" && "$(sha256sum "$tarball" | cut -d' ' -f1)" == "$KDECONNECT_SHA256" ]]; then
+  log "using cached $(basename "$tarball")"
+else
+  url="https://download.kde.org/stable/release-service/$KDECONNECT_VERSION/src/$(basename "$tarball")"
+  log "downloading $url"
+  curl -fsSL --retry 3 -o "$tarball.part" "$url" || die "download failed: $url"
+  got="$(sha256sum "$tarball.part" | cut -d' ' -f1)"
+  [[ "$got" == "$KDECONNECT_SHA256" ]] || { rm -f "$tarball.part"; die "sha256 mismatch for $url: got $got, pin $KDECONNECT_SHA256"; }
+  mv "$tarball.part" "$tarball"
+  find "$cache/sources" -maxdepth 1 -name 'kdeconnect-kde-*' ! -name "$(basename "$tarball")" -delete -print \
+    | while read -r old; do log "removed old source $old"; done
 fi
+
+# Fixed, version-free paths (not mktemp): absolute paths end up in compile flags, so in the ccache key.
+work="$cache/work"
+src="$work/kdeconnect-kde"
+staging="$(dirname "$prefix")/.kdeconnect-staging"   # same filesystem as $prefix: mv is a rename
+cleanup() {
+  rm -rf "$work" "$staging"
+  if [[ -n "${sudo_keepalive:-}" ]]; then kill "$sudo_keepalive" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+rm -rf "$work" "$staging"
+mkdir -p "$src"
+tar -xf "$tarball" -C "$src" --strip-components=1
+patch -d "$src" -p1 --forward --no-backup-if-mismatch -s <"$patch" \
+  || die "$(basename "$patch") doesn't apply to kdeconnect-kde $KDECONNECT_VERSION; port it"
+log "patch applied"
+
 export CCACHE_DIR="$cache/ccache" CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-3G}"
 ccache -z >/dev/null
-
-# Fixed path (not mktemp): absolute paths end up in compile flags + debug info, so they're part of the ccache key.
-work="$cache/work"
-rm -rf "$work"
-trap 'rm -rf "$work"; [[ -n "${sudo_keepalive:-}" ]] && kill "$sudo_keepalive" 2>/dev/null; true' EXIT
-git clone -q --depth 1 --branch "$tag" \
-  https://gitlab.archlinux.org/archlinux/packaging/packages/kdeconnect.git "$work/pkg"
-cd "$work/pkg"
-
-# Suffix pkgrel: newer than Arch's same build, older than its next rebuild (which drops the patch).
-sed -i -E 's/^pkgrel=([0-9]+)$/pkgrel=\1.1/' PKGBUILD
-grep -qE '^pkgrel=[0-9]+\.1$' PKGBUILD || { log "unexpected pkgrel line in PKGBUILD"; exit 1; }
-
-# System + user makepkg config, plus ccache; --config skips the user config, so source it here.
-cat >"$work/makepkg.conf" <<EOF
-source /etc/makepkg.conf
-for c in /etc/makepkg.conf.d/*.conf; do [[ -r \$c ]] && source "\$c"; done
-for c in "\${XDG_CONFIG_HOME:-\$HOME/.config}/pacman/makepkg.conf" "\$HOME/.makepkg.conf"; do
-  [[ -r \$c ]] && { source "\$c"; break; }
-done
-BUILDENV+=(ccache)
-EOF
-export SRCDEST="$cache/sources"   # tarball + signature reused when the version didn't change
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
-mk() { makepkg --config "$work/makepkg.conf" "$@"; }
+start=$SECONDS
+# KDE_INSTALL_USE_QT_SYS_PATHS=OFF: plugins/QML into $prefix, never /usr/lib/qt6.
+cmake -S "$src" -B "$work/build" -G Ninja --log-level=WARNING \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$prefix" \
+  -DKDE_INSTALL_LIBDIR=lib \
+  -DKDE_INSTALL_USE_QT_SYS_PATHS=OFF \
+  -DCMAKE_INSTALL_RPATH="$prefix/lib" \
+  -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+  -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+  -DBUILD_TESTING=OFF >/dev/null
+log "configured; compiling with $CMAKE_BUILD_PARALLEL_LEVEL jobs"
+cmake --build "$work/build"
+log "compiled in $((SECONDS - start)) s; ccache: $(ccache --print-stats | awk -F'\t' '/^direct_cache_hit|^preprocessed_cache_hit|^cache_miss/{printf "%s=%s ", $1, $2}')"
 
-export PACKAGER="$marker patched build <noreply@localhost>"
-# Release-signing keys ship in the packaging repo; throwaway keyring so the user's stays untouched.
-export GNUPGHOME="$work/gnupg"
-mkdir -m 700 "$GNUPGHOME"
-gpg --batch --quiet --import keys/pgp/*.asc
-log "imported $(ls keys/pgp/*.asc | wc -l) signing key(s) into temp keyring"
-mk -o --nodeps --noconfirm   # fetch + PGP-verify + extract
-src="$(find src -maxdepth 1 -type d -name 'kdeconnect-kde-*' | head -1)"
-[[ -n "$src" ]] || { log "source dir not found"; exit 1; }
+DESTDIR="$staging" cmake --install "$work/build" >/dev/null
+staged="$staging$prefix"
+[[ -x "$staged/bin/kdeconnectd" ]] || die "staged install has no bin/kdeconnectd"
+bad="$(broken_elf "$staged" LD_LIBRARY_PATH="$staged/lib")"
+[[ -z "$bad" ]] || die "staged install has an unresolved library ($bad); working install untouched"
+cat >"$staged/workstation-connect-build" <<EOF
+version=$KDECONNECT_VERSION
+patch_sha256=$(sha256sum "$patch" | cut -d' ' -f1)
+recipe=$(recipe)
+qt6_base=$(pkgver qt6-base)
+kf=$(pkgver kcoreaddons)
+built=$(date -Is)
+EOF
 
-# Version-free source dir: otherwise every path (and so every ccache key) changes with the version.
-if grep -q -- '-S \$pkgname-kde-\$pkgver' PKGBUILD; then
-  mv "$src" src/kdeconnect-kde
-  src=src/kdeconnect-kde
-  sed -i 's/-S \$pkgname-kde-\$pkgver/-S kdeconnect-kde/' PKGBUILD
-else
-  log "warn: PKGBUILD build() layout changed; ccache only helps reruns of the same version"
+# Swap: old → .old, staged → prefix, drop .old. Rename failure restores the old install.
+mkdir -p "$(dirname "$prefix")"
+rm -rf "$prefix.old"
+[[ -e "$prefix" ]] && mv "$prefix" "$prefix.old"
+if ! mv "$staged" "$prefix"; then
+  [[ -e "$prefix.old" ]] && mv "$prefix.old" "$prefix"
+  die "moving the staged install to $prefix failed; old install restored"
 fi
-patch -d "$src" -p1 --forward < "$patch"
-log "patch applied to $src"
+rm -rf "$prefix.old"
+log "installed kdeconnect $KDECONNECT_VERSION to $prefix"
 
-if [[ "${DRY_RUN:-}" == 1 ]]; then
-  mk -e --syncdeps --rmdeps --noconfirm
-  log "ccache: $(ccache --print-stats | awk -F'\t' '/^direct_cache_hit|^preprocessed_cache_hit|^cache_miss/{printf "%s=%s ", $1, $2}')"
-  cp ./*.pkg.tar.zst /tmp/
-  log "DRY_RUN: built, copied to /tmp, not installed"
-  exit 0
-fi
-mk -e --syncdeps --rmdeps --noconfirm
-log "ccache: $(ccache --print-stats | awk -F'\t' '/^direct_cache_hit|^preprocessed_cache_hit|^cache_miss/{printf "%s=%s ", $1, $2}')"
-rm -f "$cache/pkg"/kdeconnect-*.pkg.tar.*
-cp ./kdeconnect-*.pkg.tar.* "$cache/pkg/"
-pkg="$(pkgfile)"
-[[ -n "$pkg" ]] || { log "error: built package not found in $cache/pkg"; exit 1; }
-install_pkg "$pkg"
+activate 1

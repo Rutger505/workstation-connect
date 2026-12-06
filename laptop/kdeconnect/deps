@@ -1,0 +1,47 @@
+# Arch packages ./build needs (one per line), = Arch kdeconnect depends + makedepends + build tools.
+# Installed --asexplicit: must survive removing the Arch kdeconnect package / orphan cleanup.
+# runtime
+dbus
+glib2
+glibc
+kconfig
+kcoreaddons
+kcrash
+kdbusaddons
+kdeclarative
+kguiaddons
+ki18n
+kio
+kirigami
+kirigami-addons
+kitemmodels
+kjobwidgets
+knotifications
+kpeople
+kservice
+kstatusnotifieritem
+kwindowsystem
+libei
+libevdev
+libfakekey
+libstdc++
+libx11
+libxkbcommon
+libxtst
+modemmanager-qt
+openssl
+pulseaudio-qt
+qqc2-desktop-style
+qt6-base
+qt6-connectivity
+qt6-declarative
+qt6-multimedia
+solid
+wayland
+# build only
+extra-cmake-modules
+kpackage
+wayland-protocols
+cmake
+ninja
+ccache

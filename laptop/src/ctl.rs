@@ -269,6 +269,9 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
     if let Some(e) = daemon.and_then(|v| v["kde_health"]["restart_error"].as_str()) {
         tip.push(format!("kdeconnectd restart failed: {e}"));
     }
+    if let Some(b) = daemon.and_then(|v| v["kde_build"].as_str()) {
+        tip.push(format!("kdeconnect build: {b}"));
+    }
     if let Some(s) = daemon.and_then(|v| v["offline_secs"].as_u64()) {
         tip.push(format!("offline for {s}s"));
     }
