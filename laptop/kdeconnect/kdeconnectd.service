@@ -10,8 +10,8 @@ After=graphical-session.target
 Type=dbus
 BusName=org.kde.kdeconnect
 ExecStart=@PREFIX@/bin/kdeconnectd
-Environment=QT_PLUGIN_PATH=@PREFIX@/lib/qt6/plugins
-Environment=QML_IMPORT_PATH=@PREFIX@/lib/qt6/qml
+Environment=QT_PLUGIN_PATH=@PREFIX@/lib/plugins
+Environment=QML_IMPORT_PATH=@PREFIX@/lib/qml
 Environment=XDG_DATA_DIRS=@PREFIX@/share:/usr/local/share:/usr/share
 Slice=app.slice
 Restart=on-failure
