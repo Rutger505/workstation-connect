@@ -7,7 +7,8 @@
 # ~/.cache/workstation-connect/kdeconnect. A failed build never touches the working install.
 # FORCE=1: rebuild even if current. NONINTERACTIVE=1 (or no tty): never prompt, sudo -n only.
 # NO_UNIT=1: skip the systemd/D-Bus part. --check: only report (exit 0 current, 1 needs rebuild + reason
-# on stderr, 2 not built). --install-units: only write unit/D-Bus/autostart files.
+# on stderr, 2 not built; build current but unit/D-Bus files outdated = 1 too, the no-op run rewrites
+# them). --install-units: only write unit/D-Bus/autostart files.
 # Exit: 0 ok, 1 error, 3 sudo needed but not interactive (message says what to run).
 set -euo pipefail
 
@@ -35,7 +36,8 @@ log() { printf 'kdeconnect-build: %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 
 mapfile -t deps < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$here/deps")
-recipe() { cat "$here/pin" "${patches[@]}" "$here/deps" "$here/build" "$unit_tmpl" | sha256sum | cut -d' ' -f1; }
+# Unit template not in it: a unit change only rewrites the files (units_status), no recompile.
+recipe() { cat "$here/pin" "${patches[@]}" "$here/deps" "$here/build" | sha256sum | cut -d' ' -f1; }
 pkgver() { pacman -Q "$1" 2>/dev/null | cut -d' ' -f2 || true; }
 # Comparable qt6-base version: upstream version (private API) or major.minor; pkgrel never counts.
 qt_key() {
@@ -62,7 +64,7 @@ broken_elf() {
 status() {
   [[ -f "$stamp" && -x "$prefix/bin/kdeconnectd" ]] || { reason="not built ($prefix)"; return 2; }
   [[ "$(stamp_get recipe)" == "$(recipe)" ]] \
-    || { reason="recipe changed (built $(stamp_get version), pin $KDECONNECT_VERSION; pin/patch/deps/build/unit)"; return 1; }
+    || { reason="recipe changed (built $(stamp_get version), pin $KDECONNECT_VERSION; pin/patch/deps/build)"; return 1; }
   local qt_built qt_now bad
   qt_built="$(stamp_get qt6_base)" qt_now="$(pkgver qt6-base)"
   [[ "$(qt_key "$qt_built")" == "$(qt_key "$qt_now")" ]] \
@@ -71,6 +73,26 @@ status() {
   [[ -z "$bad" ]] || { reason="unresolved library: $bad"; return 1; }
   reason="kdeconnect $(stamp_get version) current"
   return 0
+}
+
+unit_content() { local t; t="$(cat "$unit_tmpl")"; printf '%s' "${t//@PREFIX@/$prefix}"; }
+dbus_content() {
+  printf '%s' "# Written by workstation-connect's laptop/kdeconnect/build; edits are overwritten.
+[D-BUS Service]
+Name=org.kde.kdeconnect
+Exec=$prefix/bin/kdeconnectd
+SystemdService=$unit"
+}
+# Sets $reason; 0 unit + D-Bus file as this recipe writes them, 1 not. Skipped under NO_UNIT=1.
+units_status() {
+  [[ "${NO_UNIT:-}" == 1 ]] && return 0
+  local f
+  for f in unit dbus; do
+    local path="${f}_file" want
+    want="$("${f}_content")"
+    [[ -f "${!path}" && "$(cat "${!path}")" == "$want" ]] \
+      || { reason="$f file outdated or missing: ${!path}"; return 1; }
+  done
 }
 
 # sudo that never hangs: prompts only when interactive, else sudo -n or exit 3 with the command to run.
@@ -92,14 +114,9 @@ write_if_changed() { # path content; returns 0 if written
 
 # Unit + D-Bus activation + hidden Arch autostart; systemctl only with a user session.
 install_units() {
-  local tmpl changed=0
-  tmpl="$(cat "$unit_tmpl")"
-  write_if_changed "$unit_file" "${tmpl//@PREFIX@/$prefix}" && changed=1
-  write_if_changed "$dbus_file" "# Written by workstation-connect's laptop/kdeconnect/build; edits are overwritten.
-[D-BUS Service]
-Name=org.kde.kdeconnect
-Exec=$prefix/bin/kdeconnectd
-SystemdService=$unit" && changed=1
+  local changed=0
+  write_if_changed "$unit_file" "$(unit_content)" && changed=1
+  write_if_changed "$dbus_file" "$(dbus_content)" && changed=1
   # Arch package's autostart (would start a second, unpatched daemon if reinstalled).
   write_if_changed "$autostart_file" $'[Desktop Entry]\nHidden=true' || true
   if ! user_session; then
@@ -164,6 +181,7 @@ activate() { # restart: 1 after a new build
 case "${1:-}" in
   --check)
     rc=0; status || rc=$?
+    if [[ "$rc" == 0 ]]; then units_status || rc=$?; fi
     log "$reason"
     exit "$rc"
     ;;
