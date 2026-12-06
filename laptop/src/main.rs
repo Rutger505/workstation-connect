@@ -12,6 +12,7 @@ mod migrate;
 mod net;
 mod phone;
 mod proto;
+mod screen;
 mod sdp;
 mod selftest;
 mod sigv4;
@@ -158,7 +159,20 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    logging::init(logging::Kind::Cli, None);
+    let action = matches!(
+        cmd,
+        Command::Menu | Command::Clip | Command::Send { .. } | Command::Browse | Command::Screen
+    );
+    if action {
+        // Started from waybar/binds/menus: stderr goes nowhere, so also log to the journal.
+        let level = match config::Config::load() {
+            Ok(c) => c.log_level,
+            Err(_) => None, // the action itself logs config problems
+        };
+        logging::init(logging::Kind::Action, level.as_deref());
+    } else {
+        logging::init(logging::Kind::Cli, None);
+    }
     debug!(cmd = cmd.name(), version = update::VERSION, "cli");
     match cmd {
         Command::Daemon => unreachable!("handled above"),
