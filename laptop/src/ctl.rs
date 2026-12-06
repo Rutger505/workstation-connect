@@ -290,7 +290,6 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
             _ => format!("workstation-connect update: {installed} → {latest} (workstation-connect update)"),
         });
     }
-    tip.push("click: menu".into());
 
     let class = match mode {
         None => "down",
