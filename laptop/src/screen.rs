@@ -599,8 +599,9 @@ pub async fn run() -> Result<()> {
         elapsed_ms = t.elapsed().as_millis() as u64,
         "screen: starting scrcpy"
     );
+    // No --turn-screen-off: Rutger wants the phone screen to stay on (2026-12-06).
     let mut child = Command::new("scrcpy")
-        .args(["--serial", &serial, "--stay-awake", "--turn-screen-off"])
+        .args(["--serial", &serial, "--stay-awake"])
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
