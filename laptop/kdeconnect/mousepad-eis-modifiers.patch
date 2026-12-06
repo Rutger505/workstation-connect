@@ -1,0 +1,184 @@
+workstation-connect: typing via EIS (luminous) dropped Shift/AltGr: the keysym search returned the bare key,
+so phone-typed "@" came out as "2" and "+" as "=" on us. Now finds key + modifier keys (plain, Shift, AltGr,
+Shift+AltGr) and holds the modifiers around the key. Upstream candidate.
+
+diff --git a/plugins/mousepad/waylandremoteinput.cpp b/plugins/mousepad/waylandremoteinput.cpp
+index dfbb546..b65a00e 100644
+--- a/plugins/mousepad/waylandremoteinput.cpp
++++ b/plugins/mousepad/waylandremoteinput.cpp
+@@ -19,6 +19,7 @@
+ #include <linux/input.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#include <vector>
+ #include <xkbcommon/xkbcommon.h>
+ 
+ namespace
+@@ -88,19 +89,27 @@ public:
+         m_xkbstate.reset(xkb_state_new(m_xkbkeymap.get()));
+     }
+ 
+-    std::optional<int> keycodeFromKeysym(xkb_keysym_t keysym)
++    // A key + the modifier keys (evdev codes) that make it produce a keysym.
++    struct KeyChord {
++        int key;
++        std::vector<int> modifiers;
++    };
++
++    // Searches plain, Shift, AltGr and Shift+AltGr (levels 0-3 on a typical layout) of the effective
++    // layout; the old level-only search returned the bare key, so '@' typed '2' on 'us'.
++    std::optional<KeyChord> keyFromKeysym(xkb_keysym_t keysym)
+     {
+-        auto layout = xkb_state_serialize_layout(m_xkbstate.get(), XKB_STATE_LAYOUT_EFFECTIVE);
++        initModifierStates();
++        const xkb_keycode_t min = xkb_keymap_min_keycode(m_xkbkeymap.get());
+         const xkb_keycode_t max = xkb_keymap_max_keycode(m_xkbkeymap.get());
+-        for (xkb_keycode_t keycode = xkb_keymap_min_keycode(m_xkbkeymap.get()); keycode < max; keycode++) {
+-            uint levelCount = xkb_keymap_num_levels_for_key(m_xkbkeymap.get(), keycode, layout);
+-            for (uint currentLevel = 0; currentLevel < levelCount; currentLevel++) {
+-                const xkb_keysym_t *syms;
+-                uint num_syms = xkb_keymap_key_get_syms_by_level(m_xkbkeymap.get(), keycode, layout, currentLevel, &syms);
+-                for (uint sym = 0; sym < num_syms; sym++) {
+-                    if (syms[sym] == keysym) {
+-                        return {keycode - 8};
++        for (const auto &combo : m_modifierStates) {
++            for (xkb_keycode_t keycode = min; keycode <= max; keycode++) {
++                if (xkb_state_key_get_one_sym(combo.state.get(), keycode) == keysym) {
++                    std::vector<int> modifiers;
++                    for (xkb_keycode_t modifier : combo.modifiers) {
++                        modifiers.push_back(modifier - 8);
+                     }
++                    return KeyChord{int(keycode - 8), modifiers};
+                 }
+             }
+         }
+@@ -110,6 +119,57 @@ public:
+ private:
+     template<auto D>
+     using deleter = std::integral_constant<decltype(D), D>;
++
++    struct ModifierState {
++        std::vector<xkb_keycode_t> modifiers;
++        std::unique_ptr<xkb_state, deleter<xkb_state_unref>> state;
++    };
++
++    std::optional<xkb_keycode_t> plainKeycodeFor(xkb_keysym_t keysym, xkb_layout_index_t layout)
++    {
++        const xkb_keycode_t max = xkb_keymap_max_keycode(m_xkbkeymap.get());
++        for (xkb_keycode_t keycode = xkb_keymap_min_keycode(m_xkbkeymap.get()); keycode <= max; keycode++) {
++            const xkb_keysym_t *syms;
++            const int count = xkb_keymap_key_get_syms_by_level(m_xkbkeymap.get(), keycode, layout, 0, &syms);
++            if (count == 1 && syms[0] == keysym) {
++                return keycode;
++            }
++        }
++        return {};
++    }
++
++    // One xkb_state per modifier combination, the modifier keys held down in it. Built lazily, once per keymap.
++    void initModifierStates()
++    {
++        if (!m_modifierStates.empty()) {
++            return;
++        }
++        const auto layout = xkb_state_serialize_layout(m_xkbstate.get(), XKB_STATE_LAYOUT_EFFECTIVE);
++        const auto shift = plainKeycodeFor(XKB_KEY_Shift_L, layout);
++        const auto altGr = plainKeycodeFor(XKB_KEY_ISO_Level3_Shift, layout);
++        qCDebug(KDECONNECT_PLUGIN_MOUSEPAD) << "keymap modifiers: shift" << shift.has_value() << "altgr" << altGr.has_value();
++
++        std::vector<std::vector<xkb_keycode_t>> combos{{}};
++        if (shift) {
++            combos.push_back({*shift});
++        }
++        if (altGr) {
++            combos.push_back({*altGr});
++        }
++        if (shift && altGr) {
++            combos.push_back({*shift, *altGr});
++        }
++        for (auto &modifiers : combos) {
++            std::unique_ptr<xkb_state, deleter<xkb_state_unref>> state(xkb_state_new(m_xkbkeymap.get()));
++            xkb_state_update_mask(state.get(), 0, 0, 0, 0, 0, layout);
++            for (xkb_keycode_t modifier : modifiers) {
++                xkb_state_update_key(state.get(), modifier, XKB_KEY_DOWN);
++            }
++            m_modifierStates.push_back({std::move(modifiers), std::move(state)});
++        }
++    }
++
++    std::vector<ModifierState> m_modifierStates;
+     std::unique_ptr<xkb_context, deleter<xkb_context_unref>> m_xkbcontext;
+     std::unique_ptr<xkb_keymap, deleter<xkb_keymap_unref>> m_xkbkeymap;
+     std::unique_ptr<xkb_state, deleter<xkb_state_unref>> m_xkbstate;
+@@ -404,6 +464,11 @@ void RemoteDesktopSession::pointerMotionAbsolute(double x, double y)
+ 
+ void RemoteDesktopSession::keyboardKeycode(int key, bool press)
+ {
++    if (press) {
++        m_heldKeys.insert(key);
++    } else {
++        m_heldKeys.remove(key);
++    }
+     if (m_ei && m_keyboard) {
+         ei_device_keyboard_key(m_keyboard, key, press);
+         ei_device_frame(m_keyboard, ei_now(m_ei));
+@@ -415,11 +480,36 @@ void RemoteDesktopSession::keyboardKeycode(int key, bool press)
+ void RemoteDesktopSession::keyboardKeysym(int sym, bool press)
+ {
+     if (m_ei && m_keyboard) {
+-        if (auto code = m_xkb->keycodeFromKeysym(sym)) {
+-            ei_device_keyboard_key(m_keyboard, *code, press);
++        // EIS takes keycodes: hold the modifiers the keysym needs (Shift for '@'), unless the packet already does.
++        const auto chord = m_xkb->keyFromKeysym(sym);
++        if (!chord) {
++            qCWarning(KDECONNECT_PLUGIN_MOUSEPAD) << "failed to convert keysym" << sym;
++            return;
++        }
++        std::vector<int> modifiers;
++        for (int modifier : chord->modifiers) {
++            if (!m_heldKeys.contains(modifier)) {
++                modifiers.push_back(modifier);
++            }
++        }
++        if (press) {
++            for (int modifier : modifiers) {
++                ei_device_keyboard_key(m_keyboard, modifier, true);
++            }
++            if (!modifiers.empty()) {
++                ei_device_frame(m_keyboard, ei_now(m_ei));
++            }
++            ei_device_keyboard_key(m_keyboard, chord->key, true);
+             ei_device_frame(m_keyboard, ei_now(m_ei));
+         } else {
+-            qCWarning(KDECONNECT_PLUGIN_MOUSEPAD) << "failed to convert keysym" << sym;
++            ei_device_keyboard_key(m_keyboard, chord->key, false);
++            ei_device_frame(m_keyboard, ei_now(m_ei));
++            for (auto it = modifiers.rbegin(); it != modifiers.rend(); ++it) {
++                ei_device_keyboard_key(m_keyboard, *it, false);
++            }
++            if (!modifiers.empty()) {
++                ei_device_frame(m_keyboard, ei_now(m_ei));
++            }
+         }
+     } else {
+         iface->NotifyKeyboardKeysym(m_xdpPath, {}, sym, press).waitForFinished();
+diff --git a/plugins/mousepad/waylandremoteinput.h b/plugins/mousepad/waylandremoteinput.h
+index c77545a..5d46070 100644
+--- a/plugins/mousepad/waylandremoteinput.h
++++ b/plugins/mousepad/waylandremoteinput.h
+@@ -10,6 +10,7 @@
+ #include "abstractremoteinput.h"
+ #include "generated/systeminterfaces/remotedesktop.h"
+ #include <QDBusObjectPath>
++#include <QSet>
+ #include <QSocketNotifier>
+ 
+ class FakeInput;
+@@ -51,6 +52,7 @@ private:
+     std::unique_ptr<Xkb> m_xkb;
+     ei *m_ei = nullptr;
+     ei_device *m_keyboard = nullptr;
++    QSet<int> m_heldKeys; // keycodes held via keyboardKeycode (packet modifiers)
+     ei_device *m_pointer = nullptr;
+     ei_device *m_absolutePointer = nullptr;
+ };

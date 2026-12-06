@@ -42,7 +42,7 @@ Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGEN
 - Captive-portal Wi-Fi is downed first, else it keeps the default route.
 - Hotspot connection is set `802-11-wireless.hidden yes` by the daemon: NM probes the SSID instead of waiting for a scan.
 - Trackpad on Hyprland: xdph has no RemoteDesktop portal → luminous for RemoteDesktop only, whitelist only `org.kde.kdeconnect.daemon` (never `remote_permission_check = false`); kdeconnectd must run in `app-org.kde.kdeconnect.daemon@workstation-connect.service` (own build's unit + D-Bus activation, `laptop/kdeconnect/build`), never bare/exec-once, else empty app ID and a hanging session. Setup in README.
-- Phone typing: kdeconnectd sends text as keysyms, luminous maps them onto the compositor's active keymap (levels 0-2: plain, Shift, AltGr). Chars not on that layout (é on plain `us`, emoji) are dropped with a luminous `Could not find keycode for keysym` warning; no fix laptop-side.
+- Phone typing: kdeconnectd sends text as keysyms; over EIS (luminous ≥0.1.15) it maps them to keycodes itself and upstream drops the modifier (`@` typed `2`): `laptop/kdeconnect/mousepad-eis-modifiers.patch` holds Shift/AltGr. Chars not on the active layout (é on plain `us`, emoji) are dropped; no fix laptop-side.
 
 ## Hardware status
 

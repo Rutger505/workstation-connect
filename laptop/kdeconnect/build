@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds kdeconnect-kde (./pin) + bluetooth-no-discovery-while-linked.patch into
+# Builds kdeconnect-kde (./pin) + the patches below into
 # ${XDG_DATA_HOME:-~/.local/share}/workstation-connect/kdeconnect, owned by workstation-connect (no pacman
 # package). Installs missing ./deps via pacman, writes + restarts the user unit
 # app-org.kde.kdeconnect.daemon@workstation-connect.service (+ D-Bus activation file), removes Arch's kdeconnect.
@@ -12,7 +12,8 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-patch="$here/bluetooth-no-discovery-while-linked.patch"
+# Explicit list, no glob: the recipe dir (kdebuild.rs) never deletes files, a dropped patch would linger.
+patches=("$here/bluetooth-no-discovery-while-linked.patch" "$here/mousepad-eis-modifiers.patch")
 unit_tmpl="$here/kdeconnectd.service"
 # shellcheck source=pin
 source "$here/pin"
@@ -34,7 +35,7 @@ log() { printf 'kdeconnect-build: %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 
 mapfile -t deps < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$here/deps")
-recipe() { cat "$here/pin" "$patch" "$here/deps" "$here/build" "$unit_tmpl" | sha256sum | cut -d' ' -f1; }
+recipe() { cat "$here/pin" "${patches[@]}" "$here/deps" "$here/build" "$unit_tmpl" | sha256sum | cut -d' ' -f1; }
 pkgver() { pacman -Q "$1" 2>/dev/null | cut -d' ' -f2 || true; }
 # Comparable qt6-base version: upstream version (private API) or major.minor; pkgrel never counts.
 qt_key() {
@@ -225,9 +226,11 @@ trap cleanup EXIT
 rm -rf "$work" "$staging"
 mkdir -p "$src"
 tar -xf "$tarball" -C "$src" --strip-components=1
-patch -d "$src" -p1 --forward --no-backup-if-mismatch -s <"$patch" \
-  || die "$(basename "$patch") doesn't apply to kdeconnect-kde $KDECONNECT_VERSION; port it"
-log "patch applied"
+for p in "${patches[@]}"; do
+  patch -d "$src" -p1 --forward --no-backup-if-mismatch -s <"$p" \
+    || die "$(basename "$p") doesn't apply to kdeconnect-kde $KDECONNECT_VERSION; port it"
+  log "patch applied: $(basename "$p")"
+done
 
 export CCACHE_DIR="$cache/ccache" CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-3G}"
 ccache -z >/dev/null
@@ -254,7 +257,7 @@ bad="$(broken_elf "$staged" LD_LIBRARY_PATH="$staged/lib")"
 [[ -z "$bad" ]] || die "staged install has an unresolved library ($bad); working install untouched"
 cat >"$staged/workstation-connect-build" <<EOF
 version=$KDECONNECT_VERSION
-patch_sha256=$(sha256sum "$patch" | cut -d' ' -f1)
+patch_sha256=$(cat "${patches[@]}" | sha256sum | cut -d' ' -f1)
 recipe=$(recipe)
 qt6_base=$(pkgver qt6-base)
 kf=$(pkgver kcoreaddons)

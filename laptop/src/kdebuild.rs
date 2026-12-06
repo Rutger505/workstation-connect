@@ -1,4 +1,4 @@
-//! Our own kdeconnect build (`laptop/kdeconnect`, issue #3). The recipe (pin, patch, deps, build
+//! Our own kdeconnect build (`laptop/kdeconnect`, issue #3). The recipe (pin, patches, deps, build
 //! script, unit template) is embedded in the binary, so a pin/patch change reaches the laptop with
 //! the auto-update. It is written to ~/.cache/workstation-connect/kdeconnect/recipe and run from
 //! there: the script's recipe hash covers the files in its own dir.
@@ -18,11 +18,16 @@ use tracing::{debug, info, warn};
 pub const BUILD_UNIT: &str = "workstation-connect-kdeconnect-build";
 
 /// (file name, content, mode). The build script hashes exactly these bytes.
-const FILES: [(&str, &str, u32); 5] = [
+const FILES: [(&str, &str, u32); 6] = [
     ("pin", include_str!("../kdeconnect/pin"), 0o644),
     (
         "bluetooth-no-discovery-while-linked.patch",
         include_str!("../kdeconnect/bluetooth-no-discovery-while-linked.patch"),
+        0o644,
+    ),
+    (
+        "mousepad-eis-modifiers.patch",
+        include_str!("../kdeconnect/mousepad-eis-modifiers.patch"),
         0o644,
     ),
     ("deps", include_str!("../kdeconnect/deps"), 0o644),
