@@ -91,7 +91,8 @@ printf '[preferred]\ndefault=hyprland;gtk\norg.freedesktop.impl.portal.RemoteDes
   > ~/.config/xdg-desktop-portal/hyprland-portals.conf
 echo '{"remote": ["org.kde.kdeconnect.daemon"]}' > ~/.config/xdg-desktop-portal-luminous/whitelist.json
 # kdeconnectd runs in its app unit app-org.kde.kdeconnect.daemon@workstation-connect.service (portal app ID),
-# also when D-Bus activates it: `kdeconnect build` writes the unit + D-Bus activation file
+# also when D-Bus activates it: `kdeconnect build` writes the unit + D-Bus activation file and links
+# org.kde.kdeconnect.daemon.desktop into ~/.local/share/applications (the portal needs it to keep the app ID)
 
 # KDE Connect over Tailscale: Tailscale up on both; ufw (Omarchy: default deny incoming) must let
 # KDE Connect in on tailscale0 (dev-env's workstation-connect install does this when ufw is there):
