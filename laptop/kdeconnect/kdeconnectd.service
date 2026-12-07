@@ -1,6 +1,8 @@
 # Written by workstation-connect's laptop/kdeconnect/build; edits are overwritten.
 # Name must stay app-org.kde.kdeconnect.daemon@*.service: xdg-desktop-portal (luminous)
-# derives the app id org.kde.kdeconnect.daemon from it (trackpad whitelist).
+# derives the app id org.kde.kdeconnect.daemon from it (trackpad whitelist), but only keeps it when
+# org.kde.kdeconnect.daemon.desktop is in the portal's own XDG_DATA_DIRS (not this unit's): build links
+# it into ~/.local/share/applications. Missing = empty app id, luminous asks every trackpad session.
 # PartOf workstation-connect.service: its stop/restart (also auto-update) takes kdeconnectd along;
 # started again by D-Bus activation once the daemon calls it. No Wants= the other way: at login
 # workstation-connect runs before the graphical session, kdeconnectd needs its environment.

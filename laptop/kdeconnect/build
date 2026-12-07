@@ -8,7 +8,7 @@
 # FORCE=1: rebuild even if current. NONINTERACTIVE=1 (or no tty): never prompt, sudo -n only.
 # NO_UNIT=1: skip the systemd/D-Bus part. --check: only report (exit 0 current, 1 needs rebuild + reason
 # on stderr, 2 not built; build current but unit/D-Bus files outdated = 1 too, the no-op run rewrites
-# them). --install-units: only write unit/D-Bus/autostart files.
+# them). --install-units: only write unit/D-Bus/autostart/desktop files.
 # Exit: 0 ok, 1 error, 3 sudo needed but not interactive (message says what to run).
 set -euo pipefail
 
@@ -28,6 +28,11 @@ old_unit="app-org.kde.kdeconnect.daemon@autostart.service"
 unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
 dbus_file="${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services/org.kde.kdeconnect.service"
 autostart_file="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/org.kde.kdeconnect.daemon.desktop"
+# xdg-desktop-portal keeps the unit-derived app id only if it finds <id>.desktop in ITS OWN XDG_DATA_DIRS
+# (not the unit's): without this link luminous gets an empty app id, so the whitelist never matches and
+# its dialog greys out AlwaysAllow. NoDisplay=true, not in launchers.
+desktop_src="$prefix/share/applications/org.kde.kdeconnect.daemon.desktop"
+desktop_link="${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.kde.kdeconnect.daemon.desktop"
 # kdeconnect-kde links Qt6::GuiPrivate (mousepad, notifications, shareinputdevices, declarativeplugin):
 # private Qt API has no ABI promise, so every qt6-base version change needs a rebuild.
 qt_private_api=1
@@ -93,6 +98,8 @@ units_status() {
     [[ -f "${!path}" && "$(cat "${!path}")" == "$want" ]] \
       || { reason="$f file outdated or missing: ${!path}"; return 1; }
   done
+  [[ -L "$desktop_link" && "$(readlink "$desktop_link")" == "$desktop_src" ]] \
+    || { reason="desktop file link outdated or missing: $desktop_link"; return 1; }
 }
 
 # sudo that never hangs: prompts only when interactive, else sudo -n or exit 3 with the command to run.
@@ -112,13 +119,29 @@ write_if_changed() { # path content; returns 0 if written
   log "wrote $1"
 }
 
-# Unit + D-Bus activation + hidden Arch autostart; systemctl only with a user session.
+# Portal app-id link (see desktop_link); replaces a stale copy/link (e.g. old prefix), never dangles.
+link_desktop_file() {
+  if [[ ! -f "$desktop_src" ]]; then
+    log "warn: $desktop_src missing (not built yet?): portal will see an empty app id, trackpad asks every session"
+    return
+  fi
+  [[ -L "$desktop_link" && "$(readlink "$desktop_link")" == "$desktop_src" ]] && return
+  if [[ -e "$desktop_link" || -L "$desktop_link" ]]; then
+    log "replacing stale $desktop_link ($(readlink "$desktop_link" 2>/dev/null || echo 'regular file'))"
+  fi
+  mkdir -p "$(dirname "$desktop_link")"
+  ln -sfn "$desktop_src" "$desktop_link"
+  log "linked $desktop_link -> $desktop_src"
+}
+
+# Unit + D-Bus activation + hidden Arch autostart + portal desktop link; systemctl only with a user session.
 install_units() {
   local changed=0
   write_if_changed "$unit_file" "$(unit_content)" && changed=1
   write_if_changed "$dbus_file" "$(dbus_content)" && changed=1
   # Arch package's autostart (would start a second, unpatched daemon if reinstalled).
   write_if_changed "$autostart_file" $'[Desktop Entry]\nHidden=true' || true
+  link_desktop_file
   if ! user_session; then
     log "no systemd user session: files written, skipping daemon-reload/enable"
     return
