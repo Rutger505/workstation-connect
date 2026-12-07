@@ -16,9 +16,10 @@ const CALL: Duration = Duration::from_secs(30);
 /// Health probe: a healthy kdeconnectd answers `selfId` in milliseconds.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The user unit kdeconnectd runs in: our own build's unit + D-Bus activation file, written by
-/// `laptop/kdeconnect/build` (`kdebuild`). Name must stay `app-org.kde.kdeconnect.daemon@*`
-/// (portal app id, trackpad whitelist).
-pub const UNIT: &str = "app-org.kde.kdeconnect.daemon@workstation-connect.service";
+/// `laptop/kdeconnect/build` (`kdebuild`). Name must stay `app-org.kde.kdeconnect.daemon@<alnum>`
+/// (portal app id, trackpad whitelist): xdg-desktop-portal's unit regex only takes `[[:alnum:]]*`
+/// after `@`, a `-` makes the id `org.kde.kdeconnect.daemon@…` (no such .desktop → empty id).
+pub const UNIT: &str = "app-org.kde.kdeconnect.daemon@workstationconnect.service";
 /// systemctl calls (restart of a hung kdeconnectd: SIGTERM ends it, its main thread isn't needed).
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -868,5 +869,16 @@ mod tests {
             file_url(std::path::Path::new("/tmp/a b#é.txt")).unwrap(),
             "file:///tmp/a%20b%23%C3%A9.txt"
         );
+    }
+
+    /// xdg-desktop-portal 1.22 `_xdp_app_info_host_parse_app_id_from_unit_name`:
+    /// `^app-(?:[[:alnum:]]+\-)?(.+?)(?:@[[:alnum:]]*|\-autostart)?\.service$`. An instance with
+    /// a `-` doesn't match `@[[:alnum:]]*`, the lazy group then swallows it into the app id.
+    #[test]
+    fn unit_gives_portal_app_id() {
+        let rest = UNIT.strip_prefix("app-").unwrap().strip_suffix(".service").unwrap();
+        let (id, instance) = rest.split_once('@').unwrap();
+        assert_eq!(id, "org.kde.kdeconnect.daemon");
+        assert!(instance.chars().all(|c| c.is_ascii_alphanumeric()), "{instance}");
     }
 }

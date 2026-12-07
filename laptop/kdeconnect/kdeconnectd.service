@@ -1,5 +1,6 @@
 # Written by workstation-connect's laptop/kdeconnect/build; edits are overwritten.
-# Name must stay app-org.kde.kdeconnect.daemon@*.service: xdg-desktop-portal (luminous)
+# Name must stay app-org.kde.kdeconnect.daemon@<alnum>.service (no `-` in the instance: the
+# portal's regex then folds it into the id): xdg-desktop-portal (luminous)
 # derives the app id org.kde.kdeconnect.daemon from it (trackpad whitelist), but only keeps it when
 # org.kde.kdeconnect.daemon.desktop is in the portal's own XDG_DATA_DIRS (not this unit's): build links
 # it into ~/.local/share/applications. Missing = empty app id, luminous asks every trackpad session.

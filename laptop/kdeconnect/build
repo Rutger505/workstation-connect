@@ -2,7 +2,7 @@
 # Builds kdeconnect-kde (./pin) + the patches below into
 # ${XDG_DATA_HOME:-~/.local/share}/workstation-connect/kdeconnect, owned by workstation-connect (no pacman
 # package). Installs missing ./deps via pacman, writes + restarts the user unit
-# app-org.kde.kdeconnect.daemon@workstation-connect.service (+ D-Bus activation file), removes Arch's kdeconnect.
+# app-org.kde.kdeconnect.daemon@workstationconnect.service (+ D-Bus activation file), removes Arch's kdeconnect.
 # No-op when current (stamp recipe matches, libs resolve, qt6-base unchanged). ccache + sources in
 # ~/.cache/workstation-connect/kdeconnect. A failed build never touches the working install.
 # FORCE=1: rebuild even if current. NONINTERACTIVE=1 (or no tty): never prompt, sudo -n only.
@@ -23,8 +23,12 @@ source "$here/pin"
 prefix="${XDG_DATA_HOME:-$HOME/.local/share}/workstation-connect/kdeconnect"
 stamp="$prefix/workstation-connect-build"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/workstation-connect/kdeconnect"
-unit="app-org.kde.kdeconnect.daemon@workstation-connect.service"
-old_unit="app-org.kde.kdeconnect.daemon@autostart.service"
+# Instance alnum only: xdg-desktop-portal parses the app id with `@[[:alnum:]]*`, a `-` breaks it
+# (id `org.kde.kdeconnect.daemon@workstation-connect`, no such .desktop → empty id, luminous asks).
+unit="app-org.kde.kdeconnect.daemon@workstationconnect.service"
+# @autostart: Arch package's (generated from its autostart file); @workstation-connect: ours before
+# the portal app-id fix (unit file written by this recipe, removed).
+old_units=(app-org.kde.kdeconnect.daemon@autostart.service app-org.kde.kdeconnect.daemon@workstation-connect.service)
 unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
 dbus_file="${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services/org.kde.kdeconnect.service"
 autostart_file="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/org.kde.kdeconnect.daemon.desktop"
@@ -100,6 +104,11 @@ units_status() {
   done
   [[ -L "$desktop_link" && "$(readlink "$desktop_link")" == "$desktop_src" ]] \
     || { reason="desktop file link outdated or missing: $desktop_link"; return 1; }
+  local u
+  for u in "${old_units[@]}"; do
+    [[ -e "$(dirname "$unit_file")/$u" ]] && { reason="old unit file still present: $u"; return 1; }
+  done
+  return 0
 }
 
 # sudo that never hangs: prompts only when interactive, else sudo -n or exit 3 with the command to run.
@@ -156,14 +165,25 @@ install_units() {
   fi
 }
 
-stop_old_unit() {
+stop_old_units() {
   user_session || return 0
-  if systemctl --user is-active -q "$old_unit" 2>/dev/null; then
-    if systemctl --user stop "$old_unit"; then log "stopped old $old_unit"; else log "warn: stopping $old_unit failed"; fi
-  fi
-  # Generated from the Arch autostart file (hidden now), so usually nothing to disable.
-  if systemctl --user is-enabled -q "$old_unit" 2>/dev/null; then
-    if systemctl --user disable -q "$old_unit"; then log "disabled old $old_unit"; else log "warn: disabling $old_unit failed"; fi
+  local u f reload=0
+  for u in "${old_units[@]}"; do
+    if systemctl --user is-active -q "$u" 2>/dev/null; then
+      if systemctl --user stop "$u"; then log "stopped old $u"; else log "warn: stopping $u failed"; fi
+    fi
+    # @autostart is generated from the Arch autostart file (hidden now), so usually nothing to disable.
+    if systemctl --user is-enabled -q "$u" 2>/dev/null; then
+      if systemctl --user disable -q "$u"; then log "disabled old $u"; else log "warn: disabling $u failed"; fi
+    fi
+    f="$(dirname "$unit_file")/$u"
+    if [[ -e "$f" ]]; then
+      if rm -f "$f"; then log "removed old unit file $f"; reload=1; else log "warn: removing $f failed"; fi
+    fi
+  done
+  if [[ "$reload" == 1 ]]; then
+    systemctl --user daemon-reload
+    log "systemd user daemon reloaded (old unit files removed)"
   fi
 }
 
@@ -190,7 +210,7 @@ remove_arch_pkg() {
 activate() { # restart: 1 after a new build
   if [[ "${NO_UNIT:-}" == 1 ]]; then log "NO_UNIT=1: skipping systemd/D-Bus setup"; return; fi
   if ! user_session; then log "no systemd user session: skipping systemd/D-Bus setup"; return; fi
-  stop_old_unit
+  stop_old_units
   remove_arch_pkg
   install_units
   if ! systemctl --user is-active -q graphical-session.target; then
