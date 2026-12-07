@@ -47,4 +47,4 @@ Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGEN
 ## Hardware status
 
 - Laptop: Acer A715-42G, MT7921 (Wi-Fi + BT). Also tested on Rutger's desktop (Omarchy, Realtek USB BT).
-- Protocol v6 (Tailscale exchange): untested on hardware. Phone typing (trackpad keyboard button): untested on hardware. v5 RFCOMM link: untested since the `btsock::settled` fix (e166f98). Auto hotspot flow untested since BT tethering was dropped.
+- Protocol v6 (Tailscale exchange): untested on hardware. Phone typing (trackpad keyboard button, Shift patch): works on the laptop (2026-12-07). v5 RFCOMM link: untested since the `btsock::settled` fix (e166f98). Auto hotspot flow untested since BT tethering was dropped.
