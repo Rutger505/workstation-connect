@@ -90,7 +90,7 @@ mkdir -p ~/.config/xdg-desktop-portal ~/.config/xdg-desktop-portal-luminous ~/.l
 printf '[preferred]\ndefault=hyprland;gtk\norg.freedesktop.impl.portal.RemoteDesktop=luminous\n' \
   > ~/.config/xdg-desktop-portal/hyprland-portals.conf
 echo '{"remote": ["org.kde.kdeconnect.daemon"]}' > ~/.config/xdg-desktop-portal-luminous/whitelist.json
-# kdeconnectd runs in its app unit app-org.kde.kdeconnect.daemon@workstation-connect.service (portal app ID),
+# kdeconnectd runs in its app unit app-org.kde.kdeconnect.daemon@workstationconnect.service (portal app ID),
 # also when D-Bus activates it: `kdeconnect build` writes the unit + D-Bus activation file and links
 # org.kde.kdeconnect.daemon.desktop into ~/.local/share/applications (the portal needs it to keep the app ID)
 
@@ -167,7 +167,7 @@ restart. No file: upload off (one info line).
 every call times out, pairing silently fails). Every kdeconnectd call has a 30 s timeout. The daemon
 probes it every 2 min (`selfId`, 5 s timeout; sooner, ≥30 s apart, when a KDE Connect call timed
 out), also while paused. Not on the bus = fine (D-Bus activation starts it). 2 hung probes in a row:
-logs its threads' kernel wait channels, `systemctl --user restart app-org.kde.kdeconnect.daemon@workstation-connect.service`,
+logs its threads' kernel wait channels, `systemctl --user restart app-org.kde.kdeconnect.daemon@workstationconnect.service`,
 log upload; at most one restart per 10 min (skip logged once). Running outside that unit: no
 restart, error in the status. Status `kde_health`: `state` = `unknown | ok | not_running | hung`,
 `last_restart` (unix s), `restart_error`.
@@ -259,7 +259,7 @@ from the link (trackpad p90 ~0.5 s late). The patch skips discovery while any BT
 (fine for one phone; a second BT peer isn't found meanwhile). `build` compiles the pinned
 kdeconnect-kde release (`pin`) + patch into `~/.local/share/workstation-connect/kdeconnect` (no pacman
 package, so Arch upgrades can't replace it; issue #3), writes the user unit
-`app-org.kde.kdeconnect.daemon@workstation-connect.service` + D-Bus activation file, removes Arch's
+`app-org.kde.kdeconnect.daemon@workstationconnect.service` + D-Bus activation file, removes Arch's
 `kdeconnect`. That unit is `PartOf=workstation-connect.service`: `systemctl --user restart workstation-connect`
 (also auto-update, crash restart) restarts kdeconnectd too, a stop stops it; D-Bus activation starts it again
 when the daemon calls it. The recipe (pin, patch, deps, build, unit template) is embedded in `workstation-connect` and
