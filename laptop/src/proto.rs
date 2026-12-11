@@ -2,6 +2,7 @@
 //! workstation-connect-android: workstation-connect/java/com/rutger/workstationconnect/Proto.kt.
 //! v5: RFCOMM stream of `[len: u8][payload]` frames instead of BLE GATT; len 0 = keepalive.
 //! v6: Tailscale IPv4 both ways (state bytes 4-7, [`Cmd::TailscaleAddr`]) for KDE Connect custom devices.
+//! v7: state flag 32, phone's Tailscale app paused (Extreme Battery Saver); address then 0.0.0.0.
 
 use serde::Serialize;
 use std::net::Ipv4Addr;
@@ -60,6 +61,7 @@ const FLAG_SHIZUKU: u8 = 1;
 const FLAG_HOTSPOT: u8 = 4;
 const FLAG_WANTED: u8 = 8;
 const FLAG_ERROR: u8 = 16;
+const FLAG_TAILSCALE_PAUSED: u8 = 32;
 
 /// Splits a byte stream into frames, whatever chunks the reads return.
 #[derive(Debug, Default)]
@@ -101,8 +103,10 @@ pub struct PhoneState {
     pub signal: Option<u8>,
     /// Phone app's protocol version.
     pub version: u8,
-    /// Phone's Tailscale IPv4 (v6+); None: none, unknown or an older app.
+    /// Phone's Tailscale IPv4 (v6+); None: none, unknown, paused or an older app.
     pub tailscale: Option<Ipv4Addr>,
+    /// Phone's Tailscale app is paused (v7+, Extreme Battery Saver): KDE Connect over Tailscale is down.
+    pub tailscale_paused: bool,
 }
 
 impl PhoneState {
@@ -115,6 +119,7 @@ impl PhoneState {
             hotspot: flags & FLAG_HOTSPOT != 0,
             wanted: flags & FLAG_WANTED != 0,
             error: flags & FLAG_ERROR != 0,
+            tailscale_paused: flags & FLAG_TAILSCALE_PAUSED != 0,
             battery,
             signal: (signal <= 4).then_some(signal),
             version,
@@ -133,7 +138,7 @@ mod tests {
     #[test]
     fn parses_state() {
         let s = PhoneState::parse(&[1 | 4 | 8, 87, 3, 5]).unwrap();
-        assert!(s.shizuku && s.hotspot && s.wanted && !s.error);
+        assert!(s.shizuku && s.hotspot && s.wanted && !s.error && !s.tailscale_paused);
         // Old phones may still set the retired BT flag: ignored.
         let old = PhoneState::parse(&[1 | 2, 50, 2, 3]).unwrap();
         assert!(old.shizuku && !old.hotspot && !old.wanted && !old.error);
@@ -162,6 +167,14 @@ mod tests {
             PhoneState::parse(&[1, 87, 3, 6, 100, 64, 1, 2, 7, 7]),
             Some(s)
         );
+    }
+
+    #[test]
+    fn parses_tailscale_paused() {
+        let s = PhoneState::parse(&[4 | 32, 15, 2, 7, 0, 0, 0, 0]).unwrap();
+        assert!(s.tailscale_paused && s.hotspot && !s.shizuku);
+        assert_eq!((s.version, s.tailscale), (7, None));
+        assert!(!PhoneState::parse(&[4, 15, 2, 7, 100, 64, 1, 2]).unwrap().tailscale_paused);
     }
 
     #[test]
