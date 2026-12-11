@@ -33,9 +33,12 @@ by hand stay, the daemon's own entry (`~/.local/state/workstation-connect/kdecon
 is replaced when the phone's IP changes. Then `forceOnNetworkChange`; again after every laptop
 network change and kdeconnectd restart, and every 60 s while the phone's KDE Connect device has no
 LAN link (phone switched networks). Re-checked every 5 min. Paused: left alone. Status `tailscale`:
-`laptop`, `phone`.
+`laptop`, `phone`, `phone_paused`. Phone's Tailscale app paused (v7 flag 32, Extreme Battery Saver; only
+known while the Bluetooth link is up): `phone_paused` true, the kept phone address (still in the custom
+devices) is dead; waybar text gets `󰀦`, class adds `tailscale-paused`, tooltip + menu info line say
+"KDE Connect over Tailscale is down: Tailscale is paused on the phone …", selftest e. fails with it.
 
-Protocol v6 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
+Protocol v7 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
 service UUID `6f2b0010-3c1d-4e8a-9f41-7a5d2c9e0b10`, SDP name "Workstation Connect", channel via SDP
 (laptop does its own SDP lookup, cached until a connect fails; not BlueZ ConnectProfile, which
 browses a device once per bluetoothd run and then misses a service added later).
@@ -51,9 +54,10 @@ link up while awake, reconnecting when it drops. Several laptops may be connecte
   the phone's version is known, and whenever the laptop's `tailscale0` IPv4 changes. The phone
   keeps it as KDE Connect custom device (discovery without a shared LAN).
 - Phone → laptop, state (>= 4 bytes, extra ignored): `[flags, battery %, signal 0-4|255, version,
-  tailscale a, b, c, d]` (version 6), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
-  command failed (2 retired). Tailscale: the phone's Tailscale IPv4, `0.0.0.0` or missing (v5 and
-  older send 4 bytes) = none/unknown. Sent right after accept and on every change.
+  tailscale a, b, c, d]` (version 7), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
+  command failed, 32 Tailscale app paused (v7: Extreme Battery Saver; its VPN keeps a dead address,
+  so the address is sent as `0.0.0.0`) (2 retired). Tailscale: the phone's Tailscale IPv4, `0.0.0.0`
+  or missing (v5 and older send 4 bytes) = none/unknown. Sent right after accept and on every change.
 
 ## Setup
 
@@ -114,7 +118,8 @@ journalctl --user -fu workstation-connect
 }
 ```
 Phone battery/signal come from the Bluetooth link when in reach, else from KDE Connect.
-CSS classes: `idle`, `nophone`, `offline`, `activating` (also during a selftest), `tethered`, `paused`, `down`.
+CSS classes: `idle`, `nophone`, `offline`, `activating` (also during a selftest), `tethered`, `paused`, `down`
+(extra flag classes below, e.g. `tailscale-paused`: see How it works).
 Outdated install (GitHub main has newer `laptop/` commits): daemon checks every 5 min, on every
 network reconnect and when the menu opens, via `git ls-remote` (no API quota); the GitHub compare API only for a main sha it
 hasn't seen yet (60 requests/h per IP). Text gets `󰚰`, tooltip shows `installed → latest`, class
@@ -196,7 +201,7 @@ timings (exit code 1 on any FAIL):
   (mousepad, notifications, sendnotifications, clipboard, ping; no remotekeyboard/remotecontrol: app drops those receivers),
   trackpad portal config, KDE Connect ping to the phone. D-Bus errors verbatim.
 - e. KDE Connect over Tailscale: laptop has a `tailscale0` IPv4, phone reported its Tailscale IP
-  (v6 app), it's in kdeconnectd's custom devices.
+  (v6 app) and its Tailscale app isn't paused (v7), it's in kdeconnectd's custom devices.
 - Then: report + logs uploaded (reason `selftest`), report handed to Rocky with
   `someclaw-thread send new -` (dev-env); prints the thread URL. Fails: says so, report stays in
   the bucket.
@@ -210,7 +215,7 @@ errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) a
 `update` (only when outdated: `installed`, `latest`, `state` = `available | updating | failed`) and
 `update_check` (last finished check: `at` unix seconds, `outcome` = `up_to_date | outdated | failed`,
 `latest` short commit, `error`; null before the first check or with an unknown build commit),
-`kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null, see How it works).
+`kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
 
 CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | setup | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
 - `pause`: auto hotspot off and KDE Connect fully off (all link providers); `resume` restores them.

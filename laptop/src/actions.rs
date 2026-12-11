@@ -512,6 +512,10 @@ fn info_line(installed: &str, view: &MenuStatus) -> String {
     if status.is_some_and(|v| v["kde_health"]["state"] == "no_providers") {
         line.push_str(" · KDE Connect link providers off, re-enabling");
     }
+    if status.is_some_and(|v| v["tailscale"]["phone_paused"] == true) {
+        line.push_str(" · ");
+        line.push_str(crate::tailscale::PAUSED_MSG);
+    }
     line
 }
 
@@ -673,6 +677,11 @@ mod tests {
         let old_daemon =
             MenuStatus::Checked(json!({"version": "v11", "update": null, "update_check": ok}));
         assert!(info(&old_daemon).contains("v12 (running daemon: v11) · up to date"));
+        let ts_paused = MenuStatus::Checked(json!({"version": "v12", "update": null,
+            "update_check": ok, "tailscale": {"phone_paused": true}}));
+        assert!(
+            info(&ts_paused).ends_with(&format!("· up to date · {}", crate::tailscale::PAUSED_MSG))
+        );
     }
 
     #[test]
