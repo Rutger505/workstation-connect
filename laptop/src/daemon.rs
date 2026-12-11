@@ -70,6 +70,10 @@ pub struct TailscaleStatus {
     pub laptop: Option<Ipv4Addr>,
     /// Phone's Tailscale IPv4 (last reported, kept across restarts), in kdeconnectd's custom devices.
     pub phone: Option<Ipv4Addr>,
+    /// Phone connected over Bluetooth reports its Tailscale app paused (v7 flag 32, e.g. Extreme
+    /// Battery Saver): `phone` is stale, KDE Connect over Tailscale can't work. False while the
+    /// link is down (unknown).
+    pub phone_paused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -1181,6 +1185,8 @@ struct Ts {
     /// Custom device entry we manage (persisted), and the phone's latest IP.
     managed: Option<Ipv4Addr>,
     phone: Option<Ipv4Addr>,
+    /// Phone reports its Tailscale app paused (mirrors status `tailscale.phone_paused`).
+    paused: bool,
     verified_at: Option<Instant>,
     nudged_at: Option<Instant>,
     nudging: bool,
@@ -1276,13 +1282,33 @@ fn ts_own(ctx: &Ctx, ts: &mut Ts) {
     }
 }
 
+/// Phone's Tailscale app paused or not; status + log only on change.
+fn ts_paused(ctx: &Ctx, ts: &mut Ts, paused: bool, why: &str) {
+    if ts.paused == paused {
+        return;
+    }
+    ts.paused = paused;
+    if paused {
+        info!(phone = ?ts.phone, "tailscale: phone's Tailscale app paused (Extreme Battery Saver?): KDE Connect over Tailscale down");
+    } else {
+        info!(
+            why,
+            "tailscale: phone's Tailscale app no longer reported paused"
+        );
+    }
+    ctx.set(|s| s.tailscale.phone_paused = paused);
+}
+
 /// Our address to the phone, the phone's address from its state.
 async fn ts_phone(ctx: &Ctx, ts: &mut Ts) {
     let link = ctx.phone.link();
     let Some(st) = link.state.filter(|_| link.connected) else {
         ts.told = None;
+        ts_paused(ctx, ts, false, "phone link down: unknown");
         return;
     };
+    // Older apps never set the flag, so this is false for them.
+    ts_paused(ctx, ts, st.tailscale_paused, "phone's state");
     if st.version < proto::TAILSCALE_VERSION {
         if ts.old_app != Some(st.version) {
             info!(

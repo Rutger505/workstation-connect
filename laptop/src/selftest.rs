@@ -414,6 +414,16 @@ async fn section_tailscale(status: &Option<Value>) -> Vec<Step> {
         return steps;
     };
     let phone = v["tailscale"]["phone"].as_str().map(str::to_string);
+    if v["tailscale"]["phone_paused"] == true {
+        // The kept address is stale: the custom devices check below would pass for nothing.
+        let why = format!(
+            "{} (last address: {})",
+            crate::tailscale::PAUSED_MSG,
+            phone.as_deref().unwrap_or("none")
+        );
+        steps.push(Step::fail("phone Tailscale address", None, why));
+        return steps;
+    }
     let app = v["phone"]["state"]["version"].as_u64();
     let Some(phone) = phone else {
         let why = match app {
@@ -699,6 +709,18 @@ fn patch_verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tailscale_names_paused_phone() {
+        let v = serde_json::json!({"tailscale": {"phone": "100.64.0.2", "phone_paused": true},
+            "phone": {"state": {"version": 7}}});
+        let steps = section_tailscale(&Some(v)).await;
+        let last = steps.last().unwrap();
+        assert_eq!(last.name, "phone Tailscale address");
+        assert_eq!(last.res, Res::Fail);
+        assert!(last.detail.contains(crate::tailscale::PAUSED_MSG));
+        assert!(last.detail.contains("100.64.0.2"));
+    }
 
     #[test]
     fn patch_verdict_names_the_wrong_part() {

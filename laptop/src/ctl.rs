@@ -204,7 +204,8 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
         text.push_str(" 󰚰");
     }
     let problem = phone.and_then(|p| p["problem"].as_str());
-    if problem.is_some() {
+    let ts_paused = daemon.is_some_and(|v| v["tailscale"]["phone_paused"] == true);
+    if problem.is_some() || ts_paused {
         text.push_str(" 󰀦");
     }
     let kde_hung = daemon.is_some_and(|v| v["kde_health"]["state"] == "hung");
@@ -259,6 +260,9 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
         KdeView::Phone(p) => tip.push(format!("KDE Connect: {} not reachable", p.name)),
         KdeView::Error(e) => tip.push(format!("KDE Connect: {e}")),
         KdeView::Unknown => {}
+    }
+    if ts_paused {
+        tip.push(crate::tailscale::PAUSED_MSG.into());
     }
     if kde_hung {
         tip.push(format!(
@@ -326,6 +330,9 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
             "not_paired" => "not-paired",
             _ => "service-missing",
         });
+    }
+    if ts_paused {
+        classes.push("tailscale-paused");
     }
     if kde_hung {
         classes.push("kde-hung");
@@ -408,6 +415,32 @@ mod tests {
         // Daemons before the watchdog have no kde_health.
         v.as_object_mut().unwrap().remove("kde_health");
         assert_eq!(format_waybar(Some(&v), &kde_phone(true))["class"], "idle");
+    }
+
+    #[test]
+    fn flags_tailscale_paused() {
+        let mut v = json!({"mode": "idle", "paused": false,
+            "phone": {"connected": true, "state": {"battery": 55, "signal": 2, "shizuku": true}},
+            "tailscale": {"laptop": "100.64.0.1", "phone": "100.64.0.2", "phone_paused": true}});
+        let w = format_waybar(Some(&v), &kde_phone(false));
+        assert_eq!(w["text"], "󰄜 55% ▄ 󰀦");
+        assert_eq!(w["class"], json!(["idle", "tailscale-paused"]));
+        assert!(
+            w["tooltip"]
+                .as_str()
+                .unwrap()
+                .contains(crate::tailscale::PAUSED_MSG)
+        );
+        v["tailscale"]["phone_paused"] = json!(false);
+        let w = format_waybar(Some(&v), &kde_phone(false));
+        assert_eq!(w["class"], "idle");
+        assert!(!w["tooltip"].as_str().unwrap().contains("Tailscale"));
+        // Daemons before v7 have no phone_paused.
+        v["tailscale"]
+            .as_object_mut()
+            .unwrap()
+            .remove("phone_paused");
+        assert_eq!(format_waybar(Some(&v), &kde_phone(false))["class"], "idle");
     }
 
     #[test]

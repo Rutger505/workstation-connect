@@ -174,7 +174,11 @@ mod tests {
         let s = PhoneState::parse(&[4 | 32, 15, 2, 7, 0, 0, 0, 0]).unwrap();
         assert!(s.tailscale_paused && s.hotspot && !s.shizuku);
         assert_eq!((s.version, s.tailscale), (7, None));
-        assert!(!PhoneState::parse(&[4, 15, 2, 7, 100, 64, 1, 2]).unwrap().tailscale_paused);
+        assert!(
+            !PhoneState::parse(&[4, 15, 2, 7, 100, 64, 1, 2])
+                .unwrap()
+                .tailscale_paused
+        );
     }
 
     #[test]
