@@ -211,6 +211,7 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
     if kde_hung {
         text.push_str(" 󰄢");
     }
+    let kde_no_providers = daemon.is_some_and(|v| v["kde_health"]["state"] == "no_providers");
 
     let mut tip = Vec::new();
     match mode {
@@ -265,6 +266,13 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
              at most once per 10 min (systemctl --user restart {})",
             crate::kde::UNIT
         ));
+    }
+    if kde_no_providers {
+        tip.push(
+            "KDE Connect off: no link provider enabled while not paused; the daemon \
+             re-enables lan + bluetooth (journalctl --user -u workstation-connect)"
+                .into(),
+        );
     }
     if let Some(e) = daemon.and_then(|v| v["kde_health"]["restart_error"].as_str()) {
         tip.push(format!("kdeconnectd restart failed: {e}"));
@@ -321,6 +329,9 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
     }
     if kde_hung {
         classes.push("kde-hung");
+    }
+    if kde_no_providers {
+        classes.push("kde-no-providers");
     }
     let class = match classes[..] {
         [c] => json!(c),
@@ -397,6 +408,21 @@ mod tests {
         // Daemons before the watchdog have no kde_health.
         v.as_object_mut().unwrap().remove("kde_health");
         assert_eq!(format_waybar(Some(&v), &kde_phone(true))["class"], "idle");
+    }
+
+    #[test]
+    fn flags_kde_no_providers() {
+        let v = json!({"mode": "idle", "paused": false,
+            "phone": {"connected": false, "state": null},
+            "kde_health": {"state": "no_providers", "last_restart": null, "restart_error": null}});
+        let w = format_waybar(Some(&v), &kde_phone(false));
+        assert_eq!(w["class"], json!(["nophone", "kde-no-providers"]));
+        assert!(
+            w["tooltip"]
+                .as_str()
+                .unwrap()
+                .contains("no link provider enabled while not paused")
+        );
     }
 
     fn kde_phone(reachable: bool) -> KdeView {

@@ -42,10 +42,12 @@ pub fn run() -> Outcome {
         move_if_new_absent(&state.join(OLD), &state.join(NEW))
     });
     try_step("old cache dir", || remove_dir(&cache.join(OLD)));
+    // XDG_RUNTIME_DIR (tmpfs) → state dir: kdeconnectd keeps paused providers off across
+    // reboots, the list must survive them too (`kde::paused_providers_path`).
     try_step("kde paused providers", || {
-        move_if_new_absent(
+        move_file_if_new_absent(
             &runtime.join(format!("{OLD}-paused-providers")),
-            &runtime.join(format!("{NEW}-paused-providers")),
+            &state.join(NEW).join(crate::kde::PAUSED_PROVIDERS_FILE),
         )
     });
 
@@ -97,6 +99,29 @@ fn move_if_new_absent(old: &Path, new: &Path) -> Result<()> {
     }
     std::fs::rename(old, new)
         .with_context(|| format!("move {} → {}", old.display(), new.display()))?;
+    info!("migrate: moved {} → {}", old.display(), new.display());
+    Ok(())
+}
+
+/// Like [`move_if_new_absent`] for a single file, also across file systems (tmpfs → disk).
+fn move_file_if_new_absent(old: &Path, new: &Path) -> Result<()> {
+    if !old.exists() {
+        return Ok(());
+    }
+    if new.exists() {
+        warn!(
+            "migrate: both {} and {} exist, keeping the new one",
+            old.display(),
+            new.display()
+        );
+        return Ok(());
+    }
+    if let Some(dir) = new.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    std::fs::copy(old, new)
+        .with_context(|| format!("copy {} → {}", old.display(), new.display()))?;
+    std::fs::remove_file(old).with_context(|| format!("remove {}", old.display()))?;
     info!("migrate: moved {} → {}", old.display(), new.display());
     Ok(())
 }
@@ -275,6 +300,24 @@ fn remove_shim() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moves_file_across_dirs() {
+        let dir = std::env::temp_dir().join(format!("wsc-migrate-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old");
+        let new = dir.join("state/workstation-connect/new");
+        move_file_if_new_absent(&old, &new).unwrap(); // nothing to move
+        assert!(!new.exists());
+        std::fs::write(&old, "lan").unwrap();
+        move_file_if_new_absent(&old, &new).unwrap();
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "lan");
+        std::fs::write(&old, "bluetooth").unwrap();
+        move_file_if_new_absent(&old, &new).unwrap(); // new one wins
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "lan");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cgroup_v2_unit() {

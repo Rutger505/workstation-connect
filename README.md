@@ -169,8 +169,10 @@ probes it every 2 min (`selfId`, 5 s timeout; sooner, ≥30 s apart, when a KDE 
 out), also while paused. Not on the bus = fine (D-Bus activation starts it). 2 hung probes in a row:
 logs its threads' kernel wait channels, `systemctl --user restart app-org.kde.kdeconnect.daemon@workstationconnect.service`,
 log upload; at most one restart per 10 min (skip logged once). Running outside that unit: no
-restart, error in the status. Status `kde_health`: `state` = `unknown | ok | not_running | hung`,
-`last_restart` (unix s), `restart_error`.
+restart, error in the status. Answers and not paused: also checks some link provider besides
+`loopback` is on; none (e.g. turned off by hand) → warns, state `no_providers` (waybar class
+`kde-no-providers`, tooltip), re-enables them like `resume`. Status `kde_health`: `state` =
+`unknown | ok | not_running | hung | no_providers`, `last_restart` (unix s), `restart_error`.
 
 **Bluetooth adapter back**: kdeconnectd's Bluetooth backend looks for an adapter only at start
 and resume, never again (`No local bluetooth adapter found`). On this laptop btusb is unloaded on
@@ -212,6 +214,10 @@ errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) a
 
 CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | setup | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
 - `pause`: auto hotspot off and KDE Connect fully off (all link providers); `resume` restores them.
+  The disabled list lives in `~/.local/state/workstation-connect/kde-paused-providers` (kdeconnectd
+  keeps them off across reboots, so the list must survive them too); no list on resume → `lan` +
+  `bluetooth`. The daemon doesn't stay paused across its restarts or reboots: the watchdog then turns
+  them back on.
 - `menu`: walker/fuzzel/wofi/rofi (dmenu mode), first found; override with `menu = [...]` in config.
   First line: installed version + update state from a fresh check (socket `check`, waits at most
   3 s, usually under 1 s: `git ls-remote`, compare API only for a new main commit), e.g.

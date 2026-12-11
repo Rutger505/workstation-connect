@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::time::Duration;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 use zbus::{Connection, Proxy};
 
 const DEST: &str = "org.kde.kdeconnect";
@@ -637,13 +637,99 @@ pub async fn ensure_logging_dropin() -> Result<bool> {
     Ok(true)
 }
 
-/// Pause = KDE Connect fully off too: disables every enabled link provider and remembers which
-/// ones (file in XDG_RUNTIME_DIR, survives daemon restarts); resume re-enables exactly those.
-pub async fn pause_sync(on: bool) -> Result<()> {
-    let state = std::env::var_os("XDG_RUNTIME_DIR")
+/// File name of the providers pause disabled, in [`crate::config::state_dir`].
+pub const PAUSED_PROVIDERS_FILE: &str = "kde-paused-providers";
+/// Enabled on resume / repair when no remembered list exists. Never `loopback` (test-only
+/// provider, off by default in kdeconnectd).
+pub const DEFAULT_PROVIDERS: [&str; 2] = ["lan", "bluetooth"];
+const LOOPBACK: &str = "loopback";
+
+/// Where pause remembers the providers it disabled. State dir, not XDG_RUNTIME_DIR: kdeconnectd
+/// keeps disabled providers in its own config across reboots, so the list must survive them too.
+pub fn paused_providers_path() -> std::path::PathBuf {
+    crate::config::state_dir().join(PAUSED_PROVIDERS_FILE)
+}
+
+/// Before the list moved to the state dir: XDG_RUNTIME_DIR (tmpfs, lost on reboot). Still read on
+/// resume (and removed) so a laptop paused on an older build resumes correctly.
+pub fn legacy_paused_providers_path(runtime: &std::path::Path) -> std::path::PathBuf {
+    runtime.join("workstation-connect-paused-providers")
+}
+
+fn runtime_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("workstation-connect-paused-providers");
+}
+
+/// Any link provider on besides loopback (loopback alone can't reach the phone).
+pub fn any_provider_enabled(providers: &[(String, bool)]) -> bool {
+    providers.iter().any(|(id, on)| *on && id != LOOPBACK)
+}
+
+/// Providers to enable on resume / repair. Remembered list: those of it kdeconnectd has and has
+/// off. No list: [`DEFAULT_PROVIDERS`] it has, only when no provider is on at all (a resume
+/// without a pause must not turn on providers the user switched off). Only ids kdeconnectd
+/// lists: `setLinkProviderState` with an unknown id dereferences null in release builds.
+pub fn providers_to_enable(
+    remembered: Option<&[String]>,
+    current: &[(String, bool)],
+) -> Vec<String> {
+    let off = |id: &str| current.iter().any(|(c, on)| c == id && !on);
+    match remembered {
+        Some(list) if !list.is_empty() => list.iter().filter(|id| off(id)).cloned().collect(),
+        _ if any_provider_enabled(current) => Vec::new(),
+        _ => DEFAULT_PROVIDERS
+            .iter()
+            .filter(|id| off(id))
+            .map(|id| id.to_string())
+            .collect(),
+    }
+}
+
+fn parse_remembered(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Remembered list from the first of `paths` that exists, plus every existing file (all removed
+/// after a successful resume). Unreadable file: warned, skipped.
+fn read_remembered(paths: &[std::path::PathBuf]) -> (Option<Vec<String>>, Vec<std::path::PathBuf>) {
+    let mut list = None;
+    let mut found = Vec::new();
+    for path in paths {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                found.push(path.clone());
+                if list.is_none() {
+                    debug!(path = %path.display(), "kde connect: remembered link providers found");
+                    list = Some(parse_remembered(&text));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!(
+                    path = %path.display(),
+                    "kde connect: remembered link providers unreadable, ignoring: {e}"
+                );
+                found.push(path.clone());
+            }
+        }
+    }
+    (list, found)
+}
+
+/// Serializes pause, resume and the watchdog's provider repair: each reads the providers and
+/// then flips them, interleaving would remember or restore the wrong set.
+pub static PROVIDER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Pause = KDE Connect fully off too: disables every enabled link provider and remembers which
+/// ones ([`paused_providers_path`], survives daemon restarts and reboots); resume re-enables
+/// those, or [`DEFAULT_PROVIDERS`] when the list is gone. Callers hold [`PROVIDER_LOCK`].
+pub async fn pause_sync(on: bool) -> Result<()> {
     let kde = Kde::connect().await?;
     if on {
         let enabled: Vec<String> = kde
@@ -657,32 +743,62 @@ pub async fn pause_sync(on: bool) -> Result<()> {
             debug!("kde connect: pause: no link provider enabled, keeping the remembered list");
             return Ok(()); // already paused (or nothing on): keep the remembered list
         }
-        std::fs::write(&state, enabled.join("\n"))?;
+        let path = paused_providers_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        std::fs::write(&path, enabled.join("\n"))
+            .with_context(|| format!("write {}", path.display()))?;
         info!("kde connect: pause: disabling link providers {enabled:?}");
         for id in &enabled {
             kde.set_link_provider(id, false).await?;
         }
     } else {
-        let text = match std::fs::read_to_string(&state) {
-            Ok(t) => t,
-            Err(e) => {
-                debug!(
-                    "kde connect: resume: nothing to re-enable ({}: {e})",
-                    state.display()
-                );
-                return Ok(());
-            }
-        };
-        info!(
-            "kde connect: resume: enabling link providers {:?}",
-            text.lines().collect::<Vec<_>>()
-        );
-        for id in text.lines().filter(|l| !l.is_empty()) {
-            kde.set_link_provider(id, true).await?;
-        }
-        std::fs::remove_file(&state)?;
+        restore_providers(&kde, "resume").await?;
     }
     Ok(())
+}
+
+/// Resume / repair: enables [`providers_to_enable`], then drops the remembered list (current and
+/// legacy path). Returns what it enabled. Callers hold [`PROVIDER_LOCK`].
+pub async fn restore_providers(kde: &Kde, why: &str) -> Result<Vec<String>> {
+    let current = kde.link_providers().await?;
+    let paths = [
+        paused_providers_path(),
+        legacy_paused_providers_path(&runtime_dir()),
+    ];
+    let (remembered, files) = read_remembered(&paths);
+    let enable = providers_to_enable(remembered.as_deref(), &current);
+    match (&remembered, enable.is_empty()) {
+        (Some(list), _) => {
+            info!("kde connect: {why}: enabling link providers {enable:?} (remembered {list:?})")
+        }
+        (None, true) => debug!(
+            "kde connect: {why}: no remembered link providers, already on: {:?}",
+            current
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        ),
+        (None, false) => warn!(
+            "kde connect: {why}: no remembered link providers ({} missing) and none on: \
+             enabling defaults {enable:?}",
+            paths[0].display()
+        ),
+    }
+    for id in &enable {
+        kde.set_link_provider(id, true).await?;
+    }
+    for f in files {
+        match std::fs::remove_file(&f) {
+            Ok(()) => debug!(path = %f.display(), "kde connect: remembered link providers removed"),
+            Err(e) => {
+                warn!(path = %f.display(), "kde connect: remove remembered link providers: {e}")
+            }
+        }
+    }
+    Ok(enable)
 }
 
 /// `["LanLinkProvider"] (description)`, without the description where kdeconnectd lacks it.
@@ -812,6 +928,77 @@ mod tests {
         assert_eq!(parse_provider("garbage"), None);
     }
 
+    fn providers(list: &[(&str, bool)]) -> Vec<(String, bool)> {
+        list.iter().map(|(id, on)| (id.to_string(), *on)).collect()
+    }
+
+    #[test]
+    fn resume_enables_remembered_providers() {
+        let current = providers(&[("bluetooth", false), ("lan", false), ("loopback", false)]);
+        let remembered = vec!["lan".to_string(), "gone".to_string()];
+        // Unknown ids never reach setLinkProviderState.
+        assert_eq!(providers_to_enable(Some(&remembered), &current), ["lan"]);
+        let current = providers(&[("bluetooth", false), ("lan", true)]);
+        assert!(providers_to_enable(Some(&remembered), &current).is_empty());
+    }
+
+    #[test]
+    fn resume_without_list_falls_back_to_defaults() {
+        let all_off = providers(&[("bluetooth", false), ("lan", false), ("loopback", false)]);
+        assert_eq!(providers_to_enable(None, &all_off), ["lan", "bluetooth"]);
+        assert_eq!(
+            providers_to_enable(Some(&[]), &all_off),
+            ["lan", "bluetooth"]
+        );
+        // Only providers this kdeconnectd has.
+        let lan_only = providers(&[("lan", false)]);
+        assert_eq!(providers_to_enable(None, &lan_only), ["lan"]);
+        // Loopback alone doesn't count as on.
+        let loopback_on = providers(&[("bluetooth", false), ("lan", false), ("loopback", true)]);
+        assert!(!any_provider_enabled(&loopback_on));
+        assert_eq!(
+            providers_to_enable(None, &loopback_on),
+            ["lan", "bluetooth"]
+        );
+        // Something real on: a user choice, leave it.
+        let bt_on = providers(&[("bluetooth", true), ("lan", false)]);
+        assert!(any_provider_enabled(&bt_on));
+        assert!(providers_to_enable(None, &bt_on).is_empty());
+    }
+
+    #[test]
+    fn remembered_list_prefers_state_dir_then_legacy() {
+        let dir = std::env::temp_dir().join(format!("wsc-paused-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join(PAUSED_PROVIDERS_FILE);
+        let legacy = legacy_paused_providers_path(&dir);
+        let paths = [state.clone(), legacy.clone()];
+        assert_eq!(read_remembered(&paths), (None, vec![]));
+        std::fs::write(&legacy, "bluetooth\nlan\n").unwrap();
+        assert_eq!(
+            read_remembered(&paths),
+            (
+                Some(vec!["bluetooth".into(), "lan".into()]),
+                vec![legacy.clone()]
+            )
+        );
+        std::fs::write(&state, "lan").unwrap();
+        assert_eq!(
+            read_remembered(&paths),
+            (Some(vec!["lan".into()]), vec![state, legacy])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paused_providers_live_in_state_dir() {
+        assert!(paused_providers_path().starts_with(crate::config::state_dir()));
+        assert_eq!(
+            legacy_paused_providers_path(std::path::Path::new("/run/user/1000")),
+            std::path::Path::new("/run/user/1000/workstation-connect-paused-providers")
+        );
+    }
+
     fn info() -> DeviceInfo {
         DeviceInfo {
             id: "abc".into(),
@@ -876,9 +1063,16 @@ mod tests {
     /// a `-` doesn't match `@[[:alnum:]]*`, the lazy group then swallows it into the app id.
     #[test]
     fn unit_gives_portal_app_id() {
-        let rest = UNIT.strip_prefix("app-").unwrap().strip_suffix(".service").unwrap();
+        let rest = UNIT
+            .strip_prefix("app-")
+            .unwrap()
+            .strip_suffix(".service")
+            .unwrap();
         let (id, instance) = rest.split_once('@').unwrap();
         assert_eq!(id, "org.kde.kdeconnect.daemon");
-        assert!(instance.chars().all(|c| c.is_ascii_alphanumeric()), "{instance}");
+        assert!(
+            instance.chars().all(|c| c.is_ascii_alphanumeric()),
+            "{instance}"
+        );
     }
 }

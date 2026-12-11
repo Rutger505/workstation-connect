@@ -82,6 +82,9 @@ pub enum KdeState {
     NotRunning,
     /// On the bus but not answering; restarted after 2 probes in a row.
     Hung,
+    /// Answers, not paused, but no link provider on besides loopback (KDE Connect can't reach
+    /// the phone): the watchdog re-enables them; stays while that fails.
+    NoProviders,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -709,7 +712,8 @@ async fn kde_watch(ctx: Arc<Ctx>) {
 
 /// kdeconnectd watchdog: probes every 2 min (earlier when a KDE Connect call timed out, at
 /// most every 30 s); 2 hung probes in a row → restart its unit, at most once per 10 min. Runs
-/// during pause too: pause only disables link providers, kdeconnectd keeps running.
+/// during pause too: pause only disables link providers, kdeconnectd keeps running. Answers and
+/// not paused: also checks some link provider is on ([`kde_providers_check`]).
 async fn kde_watchdog(ctx: Arc<Ctx>) {
     use crate::kde::{Health, Kde};
     use logic::{KdeProbe, KdeVerdict, KdeWatchdog};
@@ -722,6 +726,7 @@ async fn kde_watchdog(ctx: Arc<Ctx>) {
     let mut wd = KdeWatchdog::default();
     let mut kde: Option<Kde> = None;
     let mut last_err: Option<String> = None;
+    let mut providers_err: Option<String> = None;
     loop {
         let probed_at = Instant::now();
         if kde.is_none() {
@@ -750,11 +755,12 @@ async fn kde_watchdog(ctx: Arc<Ctx>) {
         if probe != KdeProbe::Error {
             last_err = None;
         }
-        let state = match probe {
-            KdeProbe::Ok => Some(KdeState::Ok),
-            KdeProbe::NotRunning => Some(KdeState::NotRunning),
-            KdeProbe::Hung => Some(KdeState::Hung),
-            KdeProbe::Error => None,
+        let state = match (probe, &kde) {
+            (KdeProbe::Ok, Some(k)) => Some(kde_providers_check(&ctx, k, &mut providers_err).await),
+            (KdeProbe::Ok, None) => Some(KdeState::Ok),
+            (KdeProbe::NotRunning, _) => Some(KdeState::NotRunning),
+            (KdeProbe::Hung, _) => Some(KdeState::Hung),
+            (KdeProbe::Error, _) => None,
         };
         let before = ctx.status.borrow().kde_health.state;
         if let Some(state) = state {
@@ -800,6 +806,82 @@ async fn kde_watchdog(ctx: Arc<Ctx>) {
                 }
             } => debug!("kde watchdog: early probe (a KDE Connect call timed out)"),
         }
+    }
+}
+
+/// Not paused but no link provider on besides loopback (pause list lost to a reboot on an older
+/// build, switched off by hand): KDE Connect can't reach the phone. Re-enables them like resume
+/// (remembered list, else lan + bluetooth). Under [`crate::kde::PROVIDER_LOCK`], pause state
+/// read inside it: never undoes a pause, never races pause/resume. Returns the state to report.
+async fn kde_providers_check(
+    ctx: &Ctx,
+    kde: &crate::kde::Kde,
+    last_err: &mut Option<String>,
+) -> KdeState {
+    let _providers = crate::kde::PROVIDER_LOCK.lock().await;
+    if *ctx.paused.borrow() {
+        trace!("kde watchdog: paused, link providers off on purpose");
+        return KdeState::Ok;
+    }
+    let providers = match kde.link_providers().await {
+        Ok(p) => p,
+        Err(e) => {
+            warn_changed(last_err, "link providers", &e);
+            if crate::kde::timed_out(&e) {
+                ctx.kde_poke.notify_one();
+            }
+            // Unknown: keep reporting a known problem, else it answered (selfId did).
+            return match ctx.status.borrow().kde_health.state {
+                KdeState::NoProviders => KdeState::NoProviders,
+                _ => KdeState::Ok,
+            };
+        }
+    };
+    if crate::kde::any_provider_enabled(&providers) {
+        *last_err = None;
+        return KdeState::Ok;
+    }
+    if ctx.status.borrow().kde_health.state != KdeState::NoProviders {
+        warn!(
+            ?providers,
+            "kdeconnectd has no link provider on while not paused: KDE Connect can't reach the \
+             phone, re-enabling"
+        );
+        ctx.set(|s| s.kde_health.state = KdeState::NoProviders);
+    }
+    match crate::kde::restore_providers(kde, "repair").await {
+        Ok(enabled) if !enabled.is_empty() => {
+            info!(?enabled, "kdeconnectd link providers repaired");
+            *last_err = None;
+            KdeState::Ok
+        }
+        Ok(_) => {
+            warn_changed(
+                last_err,
+                "link providers",
+                &anyhow::anyhow!(
+                    "none of {:?} available to enable",
+                    crate::kde::DEFAULT_PROVIDERS
+                ),
+            );
+            KdeState::NoProviders
+        }
+        Err(e) => {
+            warn_changed(last_err, "re-enable link providers", &e);
+            if crate::kde::timed_out(&e) {
+                ctx.kde_poke.notify_one();
+            }
+            KdeState::NoProviders
+        }
+    }
+}
+
+/// Warns only when the message changed since the last one (watchdog loop: changes, not repeats).
+fn warn_changed(last: &mut Option<String>, what: &str, e: &anyhow::Error) {
+    let e = format!("{what}: {e:#}");
+    if last.as_ref() != Some(&e) {
+        warn!("kde watchdog: {e}");
+        *last = Some(e);
     }
 }
 
@@ -1503,6 +1585,9 @@ async fn client(ctx: Arc<Ctx>, stream: UnixStream) -> Result<()> {
         }
         let c = ctx.clone();
         tokio::spawn(async move {
+            let _providers = crate::kde::PROVIDER_LOCK.lock().await;
+            // Latest pause state, not this request's: a quick pause → resume must end resumed.
+            let on = *c.paused.borrow();
             if let Err(e) = crate::kde::pause_sync(on).await {
                 warn!("kde connect pause={on}: {e:#}");
                 if crate::kde::timed_out(&e) {
@@ -1869,4 +1954,26 @@ fn internet_check() -> Result<()> {
         bail!("GET {CHECK_URL}: unexpected answer (captive portal?)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kde_state_serializes_snake_case() {
+        for (state, name) in [
+            (KdeState::Unknown, "unknown"),
+            (KdeState::Ok, "ok"),
+            (KdeState::NotRunning, "not_running"),
+            (KdeState::Hung, "hung"),
+            (KdeState::NoProviders, "no_providers"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<KdeState>(serde_json::json!(name)).unwrap(),
+                state
+            );
+        }
+    }
 }
