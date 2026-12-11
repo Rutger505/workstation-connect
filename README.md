@@ -28,7 +28,8 @@ Phone ↔ laptop link for a Pixel 9 and an Arch/Hyprland laptop.
 hotspot off) KDE Connect's UDP broadcast never reaches the phone. Both run Tailscale, so each side
 puts the other's Tailscale IPv4 in its KDE Connect custom devices (exchanged over Bluetooth, protocol
 v6). Laptop: own address = IPv4 in 100.64.0.0/10 on `tailscale0` (checked every 15 s and on network
-changes); the phone's goes into kdeconnectd's `customDevices` (D-Bus property), merged: entries added
+changes); the phone's (only if it's a peer in `tailscale status --json`; unchecked when Tailscale
+isn't running) goes into kdeconnectd's `customDevices` (D-Bus property), merged: entries added
 by hand stay, the daemon's own entry (`~/.local/state/workstation-connect/kdeconnect-custom-device`)
 is replaced when the phone's IP changes. Then `forceOnNetworkChange`; again after every laptop
 network change and kdeconnectd restart, and every 60 s while the phone's KDE Connect device has no
@@ -56,7 +57,8 @@ link up while awake, reconnecting when it drops. Several laptops may be connecte
 - Phone → laptop, state (>= 4 bytes, extra ignored): `[flags, battery %, signal 0-4|255, version,
   tailscale a, b, c, d]` (version 7), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
   command failed, 32 Tailscale app paused (v7: Extreme Battery Saver; its VPN keeps a dead address,
-  so the address is sent as `0.0.0.0`) (2 retired). Tailscale: the phone's Tailscale IPv4, `0.0.0.0`
+  so the address is sent as `0.0.0.0`) (2 retired). Tailscale: the phone's Tailscale IPv4 (its VPN
+  network only, never the carrier's CGNAT 100.64/10 address on mobile data), `0.0.0.0`
   or missing (v5 and older send 4 bytes) = none/unknown. Sent right after accept and on every change.
 
 ## Setup
@@ -231,8 +233,9 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
 - `screen`: scrcpy over wireless debugging (on anyway for Shizuku; Android keeps it on only while
   the phone is on Wi-Fi, not while it runs the hotspot). Finding the phone, first that works: ready
   adb device (stale/offline network entries dropped) → mDNS (same network) → last working ip:port
-  (`~/.local/state/workstation-connect/screen.json`) → phone's Tailscale IP + last port (no shared
-  LAN). Each address gets a 2 s TCP probe before `adb connect`. First time: `adb pair <ip:port> <code>`.
+  (`~/.local/state/workstation-connect/screen.json`) → phone's Tailscale IP (from the daemon) + last
+  port (no shared LAN; port only known after one working connection, e.g. on the same Wi-Fi). mDNS =
+  `adb mdns services` (adb's own backend, no avahi). Each address gets a 2 s TCP probe before `adb connect`. First time: `adb pair <ip:port> <code>`.
 - Actions (`menu`, `clip`, `send`, `browse`, `screen`) log to the journal (`workstation-connect-cli`)
   as well as a terminal. Failure: error line, desktop notification (notify-send) with the reason,
   log upload `action-fail` via the daemon.

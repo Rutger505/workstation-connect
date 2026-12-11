@@ -42,6 +42,8 @@ pub enum ScreenError {
     NotFound {
         tried: Vec<String>,
         mdns_note: Option<String>,
+        /// Phone's Tailscale IP when it couldn't be tried: no port known (no mDNS, no screen.json).
+        tailscale_no_port: Option<Ipv4Addr>,
     },
     Scrcpy {
         code: Option<i32>,
@@ -61,7 +63,11 @@ impl fmt::Display for ScreenError {
                  phone: Developer options → Wireless debugging → Pair device with pairing code, \
                  then run `adb pair <ip:port> <code>` here"
             ),
-            ScreenError::NotFound { tried, mdns_note } => {
+            ScreenError::NotFound {
+                tried,
+                mdns_note,
+                tailscale_no_port,
+            } => {
                 write!(
                     f,
                     "phone not found: wireless debugging must be on and the phone on Wi-Fi \
@@ -70,13 +76,20 @@ impl fmt::Display for ScreenError {
                 if let Some(n) = mdns_note {
                     write!(f, "; {n}")?;
                 }
-                if tried.is_empty() {
-                    write!(
+                if !tried.is_empty() {
+                    write!(f, "; tried {}", tried.join(", "))?;
+                }
+                match (tailscale_no_port, tried.is_empty()) {
+                    (Some(ip), _) => write!(
+                        f,
+                        "; phone is reachable via Tailscale ({ip}) but its wireless debugging port \
+                         is unknown: connect once on the same Wi-Fi so it gets remembered"
+                    ),
+                    (None, true) => write!(
                         f,
                         "; no address to try (no mDNS answer, no last address, no Tailscale IP)"
-                    )
-                } else {
-                    write!(f, "; tried {}", tried.join(", "))
+                    ),
+                    (None, false) => Ok(()),
                 }
             }
             ScreenError::Scrcpy { code, tail } => {
@@ -525,6 +538,12 @@ async fn find_phone() -> Result<String> {
 
     let ((services, mdns_note), ts) = tokio::join!(mdns(), tailscale_ip());
     let list = candidates(&services, remembered.as_ref(), ts);
+    // A Tailscale candidate needs a port from mDNS or screen.json (only written after a working
+    // connection); without one the IP alone is useless.
+    let tailscale_no_port = ts.filter(|_| !list.iter().any(|c| c.source == Source::Tailscale));
+    if let Some(ip) = tailscale_no_port {
+        debug!(%ip, "screen: phone's Tailscale IP known but no port remembered: can't try it");
+    }
     info!(
         candidates = ?list.iter().map(|c| format!("{} ({})", c.addr, c.source.as_str())).collect::<Vec<_>>(),
         "screen: no adb device, connecting"
@@ -582,8 +601,18 @@ async fn find_phone() -> Result<String> {
     if let Some(addr) = not_paired {
         return Err(ScreenError::NotPaired { addr }.into());
     }
-    warn!(?tried, mdns_note, "screen: phone not found");
-    Err(ScreenError::NotFound { tried, mdns_note }.into())
+    warn!(
+        ?tried,
+        mdns_note,
+        ?tailscale_no_port,
+        "screen: phone not found"
+    );
+    Err(ScreenError::NotFound {
+        tried,
+        mdns_note,
+        tailscale_no_port,
+    }
+    .into())
 }
 
 pub async fn run() -> Result<()> {
@@ -791,6 +820,7 @@ mod tests {
         let e = ScreenError::NotFound {
             tried: vec!["100.101.1.2:37123 (Tailscale): port closed".into()],
             mdns_note: None,
+            tailscale_no_port: None,
         };
         let s = e.to_string();
         assert!(s.starts_with("phone not found: wireless debugging must be on"));
@@ -798,11 +828,23 @@ mod tests {
         assert!(
             ScreenError::NotFound {
                 tried: vec![],
-                mdns_note: None
+                mdns_note: None,
+                tailscale_no_port: None,
             }
             .to_string()
             .contains("no address to try")
         );
+        // Tailscale IP known, no port: said plainly, not "no Tailscale IP".
+        let s = ScreenError::NotFound {
+            tried: vec![],
+            mdns_note: None,
+            tailscale_no_port: Some(Ipv4Addr::new(100, 71, 72, 62)),
+        }
+        .to_string();
+        assert!(s.contains(
+            "reachable via Tailscale (100.71.72.62) but its wireless debugging port is unknown"
+        ));
+        assert!(!s.contains("no address to try"));
         assert!(
             ScreenError::NotPaired {
                 addr: "1.2.3.4:5".into()

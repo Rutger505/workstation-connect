@@ -1187,6 +1187,9 @@ struct Ts {
     phone: Option<Ipv4Addr>,
     /// Phone reports its Tailscale app paused (mirrors status `tailscale.phone_paused`).
     paused: bool,
+    /// Last reported address that isn't in our tailnet (e.g. the carrier's CGNAT IP from an old
+    /// app) and when it was checked: skipped until [`TS_RECHECK_REJECTED`] passes.
+    rejected: Option<(Ipv4Addr, Instant)>,
     verified_at: Option<Instant>,
     nudged_at: Option<Instant>,
     nudging: bool,
@@ -1323,6 +1326,7 @@ async fn ts_phone(ctx: &Ctx, ts: &mut Ts) {
     ts.old_app = None;
     if let Some(ip) = st.tailscale
         && ts.phone != Some(ip)
+        && ts_accept(ts, ip).await
     {
         info!(phone = %ip, previous = ?ts.phone, "tailscale: phone reported its address");
         ts.phone = Some(ip);
@@ -1351,6 +1355,45 @@ async fn ts_phone(ctx: &Ctx, ts: &mut Ts) {
                 warn!("tailscale: telling the phone our address {want}: {e}");
                 ts.send_err = Some(e);
             }
+        }
+    }
+}
+
+/// Recheck a rejected phone address this often (it may join the tailnet meanwhile).
+const TS_RECHECK_REJECTED: Duration = Duration::from_secs(300);
+
+/// A newly reported phone address counts only when it's a peer in our tailnet (100.64/10 is
+/// also carrier CGNAT space). Tailscale not running / unknown: accepted as before.
+async fn ts_accept(ts: &mut Ts, ip: Ipv4Addr) -> bool {
+    if let Some((r, at)) = ts.rejected
+        && r == ip
+        && at.elapsed() < TS_RECHECK_REJECTED
+    {
+        trace!(phone = %ip, "tailscale: still ignoring the phone's non-tailnet address");
+        return false;
+    }
+    match crate::tailscale::is_peer(ip).await {
+        Some(false) => {
+            if ts.rejected.map(|(r, _)| r) != Some(ip) {
+                warn!(
+                    phone = %ip,
+                    current = ?ts.phone,
+                    "tailscale: phone reported an address that isn't a peer in our tailnet \
+                     (carrier CGNAT?): ignoring it"
+                );
+            } else {
+                debug!(phone = %ip, "tailscale: rechecked, still not a tailnet peer");
+            }
+            ts.rejected = Some((ip, Instant::now()));
+            false
+        }
+        Some(true) => {
+            ts.rejected = None;
+            true
+        }
+        None => {
+            debug!(phone = %ip, "tailscale: tailnet unknown, taking the phone's address unchecked");
+            true
         }
     }
 }
