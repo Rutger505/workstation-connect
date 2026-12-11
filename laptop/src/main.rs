@@ -13,6 +13,7 @@ mod net;
 mod phone;
 mod proto;
 mod screen;
+mod screenwire;
 mod sdp;
 mod selftest;
 mod sigv4;

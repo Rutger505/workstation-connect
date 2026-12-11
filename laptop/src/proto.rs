@@ -3,6 +3,8 @@
 //! v5: RFCOMM stream of `[len: u8][payload]` frames instead of BLE GATT; len 0 = keepalive.
 //! v6: Tailscale IPv4 both ways (state bytes 4-7, [`Cmd::TailscaleAddr`]) for KDE Connect custom devices.
 //! v7: state flag 32, phone's Tailscale app paused (Extreme Battery Saver); address then 0.0.0.0.
+//! v8: screen session ([`Cmd::ScreenSession`] → typed frame [`ScreenReply`]); typed frames = first
+//! byte with bit 128 set (never a state flag).
 
 use serde::Serialize;
 use std::net::Ipv4Addr;
@@ -25,6 +27,9 @@ pub enum Cmd {
     /// Laptop's Tailscale IPv4 for the phone's KDE Connect custom devices; 0.0.0.0 = none
     /// (phone removes it). Only for phones reporting version >= 6 ([`TAILSCALE_VERSION`]).
     TailscaleAddr(Ipv4Addr),
+    /// Open (or replace) the phone's screen session; the phone answers with a [`ScreenReply`]
+    /// echoing this request id. Only for phones reporting version >= 8 ([`SCREEN_VERSION`]).
+    ScreenSession(u8),
 }
 
 impl Cmd {
@@ -35,14 +40,17 @@ impl Cmd {
             Cmd::NetChanged => 3,
             Cmd::Ping => 5,
             Cmd::TailscaleAddr(_) => 6,
+            Cmd::ScreenSession(_) => 7,
         }
     }
 
     /// `[len][code][args]`.
     pub fn frame(self) -> Vec<u8> {
         let mut payload = vec![self.code()];
-        if let Cmd::TailscaleAddr(ip) = self {
-            payload.extend_from_slice(&ip.octets());
+        match self {
+            Cmd::TailscaleAddr(ip) => payload.extend_from_slice(&ip.octets()),
+            Cmd::ScreenSession(req) => payload.push(req),
+            Cmd::Off | Cmd::On | Cmd::NetChanged | Cmd::Ping => {}
         }
         let mut f = Vec::with_capacity(1 + payload.len());
         f.push(u8::try_from(payload.len()).expect("command payload fits a frame"));
@@ -55,6 +63,8 @@ impl Cmd {
 pub const NET_CHANGED_VERSION: u8 = 2;
 /// First phone protocol version that understands [`Cmd::TailscaleAddr`] and reports its own.
 pub const TAILSCALE_VERSION: u8 = 6;
+/// First phone protocol version that understands [`Cmd::ScreenSession`].
+pub const SCREEN_VERSION: u8 = 8;
 
 const FLAG_SHIZUKU: u8 = 1;
 // 2 (was "Bluetooth tethered") unused: never reuse.
@@ -62,6 +72,9 @@ const FLAG_HOTSPOT: u8 = 4;
 const FLAG_WANTED: u8 = 8;
 const FLAG_ERROR: u8 = 16;
 const FLAG_TAILSCALE_PAUSED: u8 = 32;
+/// First byte with this bit = typed frame (type = byte & 127), not state. Never a state flag.
+const TYPED: u8 = 128;
+const TYPE_SCREEN_REPLY: u8 = 1;
 
 /// Splits a byte stream into frames, whatever chunks the reads return.
 #[derive(Debug, Default)]
@@ -109,11 +122,120 @@ pub struct PhoneState {
     pub tailscale_paused: bool,
 }
 
+/// A frame from the phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    State(PhoneState),
+    ScreenReply(ScreenReply),
+    /// Typed frame of a type this laptop doesn't know (newer phone): ignored.
+    UnknownTyped(u8),
+}
+
+impl Frame {
+    /// None: malformed.
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let first = *b.first()?;
+        if first & TYPED == 0 {
+            return PhoneState::parse(b).map(Frame::State);
+        }
+        match first & !TYPED {
+            TYPE_SCREEN_REPLY => ScreenReply::parse(&b[1..]).map(Frame::ScreenReply),
+            t => Some(Frame::UnknownTyped(t)),
+        }
+    }
+}
+
+/// Phone's answer to [`Cmd::ScreenSession`]:
+/// `[129, req, status, port u16, session u32, key 32, n, n × IPv4]`, error replies end after status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenReply {
+    /// Request id from [`Cmd::ScreenSession`].
+    pub req: u8,
+    pub outcome: ScreenOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenOutcome {
+    /// Status 0.
+    Ok(ScreenOffer),
+    /// Status 1: Shizuku helper not running.
+    NoHelper,
+    /// Status 2: helper failed to open the session (reason in the app log).
+    Failed,
+    /// Any other status (newer phone).
+    Unknown(u8),
+}
+
+/// Where and how to reach the phone's screen session. `Debug` redacts the key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScreenOffer {
+    /// TCP port the helper listens on (all interfaces).
+    pub port: u16,
+    /// Session id, not secret.
+    pub session: u32,
+    /// One-time session key: secret, never log.
+    pub key: [u8; 32],
+    /// Phone's up, non-loopback IPv4s.
+    pub addrs: Vec<Ipv4Addr>,
+}
+
+impl std::fmt::Debug for ScreenOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenOffer")
+            .field("port", &self.port)
+            .field("session", &format_args!("{:08x}", self.session))
+            .field("key", &"<redacted>")
+            .field("addrs", &self.addrs)
+            .finish()
+    }
+}
+
+impl ScreenReply {
+    /// `b` = the frame without its type byte. Extra bytes after the addresses are ignored.
+    fn parse(b: &[u8]) -> Option<Self> {
+        let [req, status, ref rest @ ..] = *b else {
+            return None;
+        };
+        let outcome = match status {
+            0 => {
+                let (port, rest) = rest.split_first_chunk::<2>()?;
+                let (session, rest) = rest.split_first_chunk::<4>()?;
+                let (key, rest) = rest.split_first_chunk::<32>()?;
+                let (&n, rest) = rest.split_first()?;
+                let addrs = rest
+                    .get(..usize::from(n) * 4)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&a| Ipv4Addr::from(a))
+                    .collect();
+                let port = u16::from_be_bytes(*port);
+                if port == 0 {
+                    return None;
+                }
+                ScreenOutcome::Ok(ScreenOffer {
+                    port,
+                    session: u32::from_be_bytes(*session),
+                    key: *key,
+                    addrs,
+                })
+            }
+            1 => ScreenOutcome::NoHelper,
+            2 => ScreenOutcome::Failed,
+            s => ScreenOutcome::Unknown(s),
+        };
+        Some(Self { req, outcome })
+    }
+}
+
 impl PhoneState {
     pub fn parse(b: &[u8]) -> Option<Self> {
         let [flags, battery, signal, version, ..] = *b else {
             return None;
         };
+        if flags & TYPED != 0 {
+            return None;
+        }
         Some(Self {
             shizuku: flags & FLAG_SHIZUKU != 0,
             hotspot: flags & FLAG_HOTSPOT != 0,
@@ -182,6 +304,87 @@ mod tests {
     }
 
     #[test]
+    fn parses_frames() {
+        let st = [1 | 4, 87, 3, 8, 100, 64, 1, 2];
+        assert_eq!(
+            Frame::parse(&st),
+            Some(Frame::State(PhoneState::parse(&st).unwrap()))
+        );
+        // Typed frames are never state.
+        assert_eq!(PhoneState::parse(&[129, 9, 1, 0]), None);
+        assert_eq!(
+            Frame::parse(&[255, 1, 2, 3]),
+            Some(Frame::UnknownTyped(127))
+        );
+        assert_eq!(Frame::parse(&[]), None);
+    }
+
+    fn screen_ok(n: u8, addrs: &[[u8; 4]]) -> Vec<u8> {
+        let mut f = vec![129, 42, 0, 0x9c, 0x40, 0xde, 0xad, 0xbe, 0xef];
+        f.extend(1..=32u8);
+        f.push(n);
+        for a in addrs {
+            f.extend_from_slice(a);
+        }
+        f
+    }
+
+    #[test]
+    fn parses_screen_reply() {
+        let f = screen_ok(2, &[[192, 168, 1, 1], [100, 64, 1, 2]]);
+        let Some(Frame::ScreenReply(r)) = Frame::parse(&f) else {
+            panic!("not a screen reply: {f:?}");
+        };
+        assert_eq!(r.req, 42);
+        let ScreenOutcome::Ok(o) = &r.outcome else {
+            panic!("{r:?}");
+        };
+        assert_eq!((o.port, o.session), (40000, 0xdead_beef));
+        assert_eq!(o.key.to_vec(), (1..=32u8).collect::<Vec<_>>());
+        assert_eq!(
+            o.addrs,
+            [Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(100, 64, 1, 2)]
+        );
+        // Max size (8 addresses) fits a frame.
+        assert!(screen_ok(8, &[[1, 2, 3, 4]; 8]).len() <= 255);
+        // No addresses, extra bytes from newer phones ignored.
+        let mut f = screen_ok(0, &[]);
+        f.push(7);
+        assert!(matches!(
+            Frame::parse(&f),
+            Some(Frame::ScreenReply(ScreenReply { outcome: ScreenOutcome::Ok(o), .. })) if o.addrs.is_empty()
+        ));
+    }
+
+    #[test]
+    fn parses_screen_errors() {
+        let out = |f: &[u8]| match Frame::parse(f) {
+            Some(Frame::ScreenReply(r)) => Some((r.req, r.outcome)),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(out(&[129, 3, 1]), Some((3, ScreenOutcome::NoHelper)));
+        assert_eq!(out(&[129, 4, 2]), Some((4, ScreenOutcome::Failed)));
+        assert_eq!(out(&[129, 5, 9]), Some((5, ScreenOutcome::Unknown(9))));
+        // Truncated: missing addresses, key, port 0, no status.
+        assert_eq!(Frame::parse(&screen_ok(3, &[[1, 2, 3, 4]])), None);
+        assert_eq!(Frame::parse(&screen_ok(0, &[])[..20]), None);
+        let mut zero_port = screen_ok(0, &[]);
+        zero_port[3..5].copy_from_slice(&[0, 0]);
+        assert_eq!(Frame::parse(&zero_port), None);
+        assert_eq!(Frame::parse(&[129, 1]), None);
+    }
+
+    #[test]
+    fn screen_offer_debug_hides_key() {
+        let Some(Frame::ScreenReply(r)) = Frame::parse(&screen_ok(0, &[])) else {
+            panic!();
+        };
+        let d = format!("{r:?}");
+        assert!(d.contains("redacted") && d.contains("deadbeef"), "{d}");
+        assert!(!d.contains("[1, 2, 3"), "{d}");
+    }
+
+    #[test]
     fn encodes_commands() {
         assert_eq!(Cmd::Off.frame(), [1, 0]);
         assert_eq!(Cmd::On.frame(), [1, 1]);
@@ -195,6 +398,7 @@ mod tests {
             Cmd::TailscaleAddr(Ipv4Addr::UNSPECIFIED).frame(),
             [5, 6, 0, 0, 0, 0]
         );
+        assert_eq!(Cmd::ScreenSession(200).frame(), [2, 7, 200]);
     }
 
     #[test]
