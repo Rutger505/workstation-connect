@@ -39,7 +39,7 @@ known while the Bluetooth link is up): `phone_paused` true, the kept phone addre
 devices) is dead; waybar text gets `󰀦`, class adds `tailscale-paused`, tooltip + menu info line say
 "KDE Connect over Tailscale is down: Tailscale is paused on the phone …", selftest e. fails with it.
 
-Protocol v7 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
+Protocol v8 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
 service UUID `6f2b0010-3c1d-4e8a-9f41-7a5d2c9e0b10`, SDP name "Workstation Connect", channel via SDP
 (laptop does its own SDP lookup, cached until a connect fails; not BlueZ ConnectProfile, which
 browses a device once per bluetoothd run and then misses a service added later).
@@ -54,12 +54,58 @@ link up while awake, reconnecting when it drops. Several laptops may be connecte
   Tailscale IPv4 in network order; `0.0.0.0` = none (phone removes it). Sent after every connect once
   the phone's version is known, and whenever the laptop's `tailscale0` IPv4 changes. The phone
   keeps it as KDE Connect custom device (discovery without a shared LAN).
+- Laptop → phone, `7` screen session (v8+ phones only): `[2, 7, req]`, `req` = request id (u8, laptop
+  picks, echoed in the reply). The phone's Shizuku helper opens a TCP listener for one scrcpy session
+  and the phone answers on that link with a screen reply (below). A new request (from any laptop)
+  replaces the previous session. Used by `screen` when wireless debugging can't reach the phone
+  ("Screen session wire format" below).
 - Phone → laptop, state (>= 4 bytes, extra ignored): `[flags, battery %, signal 0-4|255, version,
-  tailscale a, b, c, d]` (version 7), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
+  tailscale a, b, c, d]` (version 8), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
   command failed, 32 Tailscale app paused (v7: Extreme Battery Saver; its VPN keeps a dead address,
   so the address is sent as `0.0.0.0`) (2 retired). Tailscale: the phone's Tailscale IPv4 (its VPN
   network only, never the carrier's CGNAT 100.64/10 address on mobile data), `0.0.0.0`
   or missing (v5 and older send 4 bytes) = none/unknown. Sent right after accept and on every change.
+  Flag 128 never exists: it marks typed frames.
+- Phone → laptop, typed frames (v8): first byte has bit 128 set, type = byte & 127; never state, unknown
+  types ignored. `129` screen reply: `[129, req, status, port (u16), session (u32), key (32 bytes), n,
+  n × IPv4 (4 bytes)]`, all integers network order. Status 0 ok, 1 no Shizuku helper, 2 failed (reason
+  in the app log); error replies end after `status`. Port: the helper's TCP listener (all interfaces,
+  only while the session lives, never 0). Session: random u32, not secret. Key: 32 random bytes,
+  one-time secret of that session (only sent over this encrypted, bonded link; never logged). Addrs:
+  the phone's up, non-loopback IPv4s (hotspot gateway, Wi-Fi, Tailscale), n ≤ 8 (frame ≤ 74 bytes).
+  Extra bytes after the addresses are ignored.
+
+**Screen session wire format** v1 (laptop `screenwire.rs`, app `ScreenWire.kt`): the laptop connects
+to `addr:port` from the screen reply over plain TCP (tries all addrs + the phone's Tailscale IP in
+parallel, first handshake wins), one connection per byte stream: 1 control connection, then 1 stream
+connection per scrcpy socket (index 0 video, 1 audio, 2 control, opened in that order).
+- Client hello, plain, 27 bytes: `"WSCS"`, version `1`, session (u32 BE), kind (`0` control, `1`
+  stream), stream index (u8, `0` for control), client nonce (16 random bytes).
+- Server: closes at once if the session isn't the live one; else sends its nonce (16 random bytes,
+  plain). Nothing else before the client proved the key.
+- Keys: `HKDF-SHA256(ikm = session key, salt = client nonce ‖ server nonce, info = "wsc-screen 1 c2s"`
+  resp. `"wsc-screen 1 s2c")`, 32 bytes each.
+- Records, both ways: `[len u32 BE][AES-256-GCM ciphertext ‖ 16-byte tag]`, `len` = ciphertext + tag
+  (17 ..= 4 MiB + 17); nonce = 4 zero bytes ‖ u64 BE record counter (per direction, from 0); AAD = the
+  27-byte hello. Plaintext = `[type][body]`: `0` AUTH (empty), `1` OK (empty), `2` ERR (UTF-8 reason),
+  `3` PUSH (jar ≤ 4 MiB), `4` START (server args after the class name, `\0`-joined, first = scrcpy
+  version), `5` STOP (empty), `6` OUT (one UTF-8 output line, no newline), `7` EXIT (i32 BE), `8` DATA
+  (1 ..= 64 KiB stream bytes).
+- First client record = AUTH; the server accepts only a 17-byte record there; fails to decrypt or no
+  AUTH within 5 s = close (5 failed auths end the session). Control: server answers OK. Stream: server
+  connects `localabstract:scrcpy_<scid>` (scid from START; retry 100 ms, ≤ 10 s), then OK, or ERR +
+  close; then DATA both ways, TCP close = EOF. The laptop opens stream i+1 only after stream i's OK.
+- Control, laptop → phone: PUSH (→ OK/ERR), START (→ OK/ERR), STOP; phone → laptop: OUT, EXIT (session
+  ends). EOF on control = STOP.
+- Test vector (both sides assert it): key `00 01 … 1f`, session `01020304`, control, client nonce
+  `a0 a1 … af`, server nonce `b0 b1 … bf`:
+  - hello `5753435301010203040000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf`
+  - c2s key `346cb6dfb0b516ee54a0e16e59b4e63b837b710570103ed390b0f941bf3a0620`
+  - s2c key `e67ad696efc17695dfacb82d8c1b326959c0235fb059a02656dd0d962f315331`
+  - c2s record 0, AUTH: `000000114babdf2e63ec83d8f952f4b4497b94055d`
+  - s2c record 0, OK: `00000011ce40654f45ec4d3edda908bdfa454a71e7`
+  - c2s record 1, START `5.0.1\0scid=12345678\0tunnel_forward=true`:
+    `00000038d51ab91c67280e5ac87f1fa903b09b220c36383fa7b79dd2d51861fd8ee5376b7c8934713f42744051c66bca27974779ae402c9f6a66aa4c`
 
 ## Setup
 
@@ -212,7 +258,10 @@ Daemon socket `$XDG_RUNTIME_DIR/workstation-connect.sock`, one request line, one
 `status | pause | resume | toggle`, `check` (update check now, answers with the status once it's
 done; at once while an auto-update runs), `watch` (status line on every change), or JSON
 `{"cmd": "selftest_link"}`, `{"cmd": "selftest_hotspot"}` (→ `{"steps": [{name, res, ms, detail}]}`),
-`{"cmd": "upload", "reason": "<reason>", "report": "…"}` (→ `{"key": …}`, null when upload off);
+`{"cmd": "upload", "reason": "<reason>", "report": "…"}` (→ `{"key": …}`, null when upload off),
+`{"cmd": "screen_session"}` (phone opens a screen session, protocol cmd 7; → `{"session": "<8 hex>",
+"port": n, "key": "<64 hex>", "addrs": ["a.b.c.d", …], "tailscale": "<phone Tailscale IPv4>"|null}`,
+the key is secret: never log it; errors when the link is down, the app predates v8 or Shizuku is off);
 errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) and `commit` (its full build commit),
 `update` (only when outdated: `installed`, `latest`, `state` = `available | updating | failed`) and
 `update_check` (last finished check: `at` unix seconds, `outcome` = `up_to_date | outdated | failed`,

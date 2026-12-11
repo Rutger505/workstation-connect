@@ -1932,6 +1932,7 @@ dependencies = [
  "hex",
  "hmac",
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

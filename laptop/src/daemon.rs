@@ -1741,6 +1741,9 @@ enum CtlReq {
         #[serde(default)]
         report: Option<String>,
     },
+    /// Open a screen session on the phone (Shizuku route of `screen`); answers with the key, so
+    /// never log the answer.
+    ScreenSession,
 }
 
 impl CtlReq {
@@ -1749,6 +1752,7 @@ impl CtlReq {
             CtlReq::SelftestLink => "selftest_link",
             CtlReq::SelftestHotspot => "selftest_hotspot",
             CtlReq::Upload { .. } => "upload",
+            CtlReq::ScreenSession => "screen_session",
         }
     }
 }
@@ -1768,7 +1772,66 @@ async fn handle(ctx: &Arc<Ctx>, req: CtlReq) -> serde_json::Value {
                 Err(e) => json!({"error": format!("{e:#}")}),
             },
         },
+        CtlReq::ScreenSession => match screen_session(ctx).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("screen session: {e:#}");
+                json!({"error": format!("{e:#}")})
+            }
+        },
     }
+}
+
+/// Phone bind + listener open; the CLI waits a bit longer for the whole request.
+const SCREEN_REPLY: Duration = Duration::from_secs(10);
+
+/// Ctl `screen_session`: `{session, port, key, addrs, tailscale}`; key = secret.
+async fn screen_session(ctx: &Ctx) -> Result<serde_json::Value> {
+    use crate::proto::ScreenOutcome;
+    let link = ctx.phone.link();
+    let Some(st) = link.state.filter(|_| link.connected) else {
+        bail!("phone not connected over Bluetooth");
+    };
+    if st.version < proto::SCREEN_VERSION {
+        bail!(
+            "phone app v{} predates screen sessions (v{}): update the app",
+            st.version,
+            proto::SCREEN_VERSION
+        );
+    }
+    if !st.shizuku {
+        bail!("Shizuku isn't running on the phone (needs wireless debugging once after a reboot)");
+    }
+    let t = Instant::now();
+    let reply = ctx.phone.screen_session(SCREEN_REPLY).await?;
+    let offer = match reply.outcome {
+        ScreenOutcome::Ok(o) => o,
+        ScreenOutcome::NoHelper => bail!("phone: Shizuku helper not running"),
+        ScreenOutcome::Failed => {
+            bail!("phone: opening the screen session failed (see the app log)")
+        }
+        ScreenOutcome::Unknown(s) => bail!("phone: screen session failed with unknown status {s}"),
+    };
+    // Paused: the kept address is dead.
+    let tailscale = {
+        let s = ctx.status.borrow();
+        s.tailscale.phone.filter(|_| !s.tailscale.phone_paused)
+    };
+    info!(
+        session = format_args!("{:08x}", offer.session),
+        port = offer.port,
+        addrs = offer.addrs.len(),
+        tailscale = ?tailscale,
+        ms = t.elapsed().as_millis() as u64,
+        "screen session opened"
+    );
+    Ok(serde_json::json!({
+        "session": format!("{:08x}", offer.session),
+        "port": offer.port,
+        "key": hex::encode(offer.key),
+        "addrs": offer.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "tailscale": tailscale.map(|ip| ip.to_string()),
+    }))
 }
 
 /// Selftest b: connect now if needed (timed), ping round trip, phone state.
