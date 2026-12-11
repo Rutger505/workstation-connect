@@ -57,6 +57,66 @@ pub fn own_ipv4() -> std::io::Result<Option<Ipv4Addr>> {
     Ok(found)
 }
 
+/// IPv4s of the tailnet's peers from `tailscale status --json` (`Peer.*.TailscaleIPs`); None
+/// when Tailscale isn't running (`BackendState` other than `Running`): nothing to check against.
+pub fn peer_ipv4s(status: &serde_json::Value) -> Option<Vec<Ipv4Addr>> {
+    if status["BackendState"].as_str() != Some("Running") {
+        return None;
+    }
+    let peers = status["Peer"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values());
+    Some(
+        peers
+            .flat_map(|p| p["TailscaleIPs"].as_array().into_iter().flatten())
+            .filter_map(|ip| ip.as_str()?.parse().ok())
+            .collect(),
+    )
+}
+
+/// Whether `ip` is a peer in our tailnet. None: unknown (Tailscale not running, CLI missing or
+/// failing; reason logged at debug), callers then keep their old behaviour.
+pub async fn is_peer(ip: Ipv4Addr) -> Option<bool> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new("tailscale")
+            .args(["status", "--json"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let out = match out {
+        Ok(Ok(o)) if o.status.success() => o.stdout,
+        Ok(Ok(o)) => {
+            debug!(status = %o.status, "tailscale status --json failed: can't check peers");
+            return None;
+        }
+        Ok(Err(e)) => {
+            debug!("tailscale status --json: {e}: can't check peers");
+            return None;
+        }
+        Err(_) => {
+            debug!("tailscale status --json took over 5 s: can't check peers");
+            return None;
+        }
+    };
+    let v: serde_json::Value = match serde_json::from_slice(&out) {
+        Ok(v) => v,
+        Err(e) => {
+            debug!("tailscale status --json unparsable ({e}): can't check peers");
+            return None;
+        }
+    };
+    let Some(peers) = peer_ipv4s(&v) else {
+        debug!(state = ?v["BackendState"].as_str(), "tailscale not running: can't check peers");
+        return None;
+    };
+    let found = peers.contains(&ip);
+    debug!(%ip, found, peers = peers.len(), "tailscale: peer check");
+    Some(found)
+}
+
 /// The custom device entry the daemon manages (the phone's Tailscale IP it last added): replaced
 /// when the phone's IP changes, entries Rutger added himself stay.
 fn managed_path() -> PathBuf {
@@ -149,6 +209,35 @@ mod tests {
             merge(&l(&["host.lan"]), Some(ip("100.64.1.2")), ip("100.64.9.9")),
             l(&["host.lan", "100.64.9.9"])
         );
+    }
+
+    #[test]
+    fn peer_ips_from_status() {
+        let v: serde_json::Value = serde_json::json!({
+            "BackendState": "Running",
+            "Self": {"TailscaleIPs": ["100.64.0.1", "fd7a::1"]},
+            "Peer": {
+                "nodekey:a": {"TailscaleIPs": ["100.71.72.62", "fd7a::2"]},
+                "nodekey:b": {"TailscaleIPs": ["100.80.1.2"]},
+                "nodekey:c": {}
+            }
+        });
+        let ips = peer_ipv4s(&v).unwrap();
+        assert_eq!(
+            ips,
+            vec![Ipv4Addr::new(100, 71, 72, 62), Ipv4Addr::new(100, 80, 1, 2)]
+        );
+        // The carrier CGNAT address the phone sometimes reported isn't a peer.
+        assert!(!ips.contains(&Ipv4Addr::new(100, 124, 163, 17)));
+        // No peers yet: empty, still a definite answer.
+        let lone = serde_json::json!({"BackendState": "Running", "Peer": null});
+        assert_eq!(peer_ipv4s(&lone), Some(vec![]));
+        // Stopped / logged out: unknown.
+        assert_eq!(
+            peer_ipv4s(&serde_json::json!({"BackendState": "Stopped"})),
+            None
+        );
+        assert_eq!(peer_ipv4s(&serde_json::json!({})), None);
     }
 
     #[test]
