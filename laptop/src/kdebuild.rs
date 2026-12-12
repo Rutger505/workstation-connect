@@ -91,10 +91,7 @@ pub fn prefix() -> PathBuf {
 pub fn materialise() -> Result<PathBuf> {
     let dir = recipe_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    for (name, content, mode) in FILES
-        .into_iter()
-        .chain([(WRAPPER.0, WRAPPER.1, 0o755)])
-    {
+    for (name, content, mode) in FILES.into_iter().chain([(WRAPPER.0, WRAPPER.1, 0o755)]) {
         write_file(&dir, name, content, mode)?;
     }
     Ok(dir.join("build"))
@@ -726,7 +723,11 @@ mod tests {
         let st = std::process::Command::new(dir.join(WRAPPER.0))
             .arg(&r)
             .arg("qt6-base changed")
-            .args(["sh", "-c", "echo 'kdeconnect-build: error: sudo needed' >&2; exit 3"])
+            .args([
+                "sh",
+                "-c",
+                "echo 'kdeconnect-build: error: sudo needed' >&2; exit 3",
+            ])
             .status()
             .unwrap();
         assert_eq!(st.code(), Some(3));

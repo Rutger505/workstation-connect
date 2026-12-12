@@ -408,13 +408,15 @@ impl Kde {
         Ok(())
     }
 
+    /// `kind` only for the log (`clip.rs`; "unknown" if it couldn't be read). kdeconnectd returns
+    /// nothing and drops types the phone doesn't advertise: callers check [`crate::clip::Kind::sendable`].
     /// Content never logged (privacy).
-    pub async fn send_clipboard(&self, id: &str) -> Result<()> {
+    pub async fn send_clipboard(&self, id: &str, kind: &str) -> Result<()> {
         let p = self
             .device(id, Some("clipboard"), "org.kde.kdeconnect.device.clipboard")
             .await?;
         p.call::<_, _, ()>("sendClipboard", &()).await?;
-        info!(device = id, "kde connect: clipboard sent");
+        info!(device = id, kind, "kde connect: clipboard sent");
         Ok(())
     }
 

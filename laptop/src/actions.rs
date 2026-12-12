@@ -88,7 +88,7 @@ fn shorten(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// notify-send; missing or failing: logged, the error is in the journal and on stderr anyway.
+/// notify-send; missing or failing: logged, the reason is in the journal and on stderr anyway.
 async fn notify(title: &str, body: &str) {
     if !which("notify-send") {
         warn!("notify-send not installed (libnotify): no desktop notification");
@@ -109,7 +109,7 @@ async fn notify(title: &str, body: &str) {
     )
     .await;
     match res {
-        Ok(Ok(o)) if o.status.success() => debug!("failure notification shown"),
+        Ok(Ok(o)) if o.status.success() => debug!(title, "notification shown"),
         Ok(Ok(o)) => warn!(
             status = %o.status,
             "notify-send: {}",
@@ -181,7 +181,7 @@ async fn run_inner(action: Action, files: Vec<std::path::PathBuf>) -> Result<()>
     let kde = Kde::connect().await?;
     let id = phone(&kde).await?;
     match action {
-        Action::Clipboard => kde.send_clipboard(&id).await,
+        Action::Clipboard => send_clipboard(&kde, &id).await,
         Action::SendFiles => {
             let files = if files.is_empty() {
                 pick_files().await?
@@ -211,6 +211,42 @@ async fn run_inner(action: Action, files: Vec<std::path::PathBuf>) -> Result<()>
             unreachable!()
         }
     }
+}
+
+/// Sends the clipboard only if the phone can receive its type; else warn + notification, no
+/// failure upload (known limitation, not a bug). Type unreadable: send anyway (old behaviour).
+async fn send_clipboard(kde: &Kde, id: &str) -> Result<()> {
+    let kind = match crate::clip::current().await {
+        Ok(k) => k,
+        Err(e) => {
+            warn!("clipboard type unknown, sending anyway: {e:#}");
+            return kde.send_clipboard(id, "unknown").await;
+        }
+    };
+    if kind.sendable() {
+        return kde.send_clipboard(id, kind.name()).await;
+    }
+    let body = match &kind {
+        crate::clip::Kind::Image(mime) => {
+            warn!(mime, "clipboard not sent: phone can't receive images yet");
+            "The phone can't receive images yet.".to_string()
+        }
+        crate::clip::Kind::Files => {
+            warn!("clipboard not sent: phone can't receive copied files yet (use Send files)");
+            "The phone can't receive copied files yet; use Send files.".to_string()
+        }
+        crate::clip::Kind::Empty => {
+            info!("clipboard not sent: empty");
+            "The clipboard is empty.".to_string()
+        }
+        crate::clip::Kind::Other(types) => {
+            warn!(?types, "clipboard not sent: no text or image");
+            "The clipboard has no text.".to_string()
+        }
+        crate::clip::Kind::Text => unreachable!("text is always sendable"),
+    };
+    notify("Clipboard not sent", &body).await;
+    Ok(())
 }
 
 /// One-time kdeconnectd setup for the phone: laptop notifications → phone, Bluetooth link (no shared

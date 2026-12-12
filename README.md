@@ -117,7 +117,7 @@ connection per scrcpy socket (index 0 video, 1 audio, 2 control, opened in that 
 
 **Laptop**
 ```
-sudo pacman -S scrcpy android-tools zenity   # optional actions
+sudo pacman -S wl-clipboard scrcpy android-tools zenity   # optional actions
 cargo install --git https://github.com/Rutger505/workstation-connect workstation-connect
 workstation-connect kdeconnect build   # engine: our patched kdeconnect, see "kdeconnect patch" (removes Arch's kdeconnect)
 mkdir -p ~/.config/workstation-connect ~/.config/systemd/user
@@ -288,6 +288,7 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
 - Actions (`menu`, `clip`, `send`, `browse`, `screen`) log to the journal (`workstation-connect-cli`)
   as well as a terminal. Failure: error line, desktop notification (notify-send) with the reason,
   log upload `action-fail` via the daemon.
+- `clip`: checks the clipboard type first (`wl-paste --list-types`, wl-clipboard; mime types only). Sends text; image/copied files/empty: not sent (phone can't receive files from the clipboard yet), warn with the mime type + notification. Type unreadable: sends anyway.
 - `browse`: mounts the phone over sftp (kdeconnectd) and opens it with xdg-open.
 - `update`: clones/fetches main into `~/.cache/workstation-connect/src`, `cargo install --path … --force --locked --target-dir ~/.cache/workstation-connect/target` (kept build cache: only changed crates recompile), checks the installed `--build-commit` (hidden flag) matches the fetched commit, then restarts the daemon if active. One at a time (lock `~/.cache/workstation-connect/update.lock`). Menu runs it
   via `xdg-terminal-exec`, else `$TERMINAL -e`. `--version` shows `v<n>`: first-parent commits
