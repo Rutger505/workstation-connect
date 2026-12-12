@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(i.addrs.len(), 2);
         assert_eq!(i.targets().len(), 3);
         let dbg = format!("{i:?}");
-        assert!(!dbg.contains("ff") || !dbg.contains(&key), "{dbg}");
+        assert!(!dbg.contains(&key), "{dbg}");
         assert!(dbg.contains("<secret>"));
         // Tailscale IP equal to a phone address: tried once
         let a = format!(

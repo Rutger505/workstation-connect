@@ -4,6 +4,8 @@
 //! Finding the phone, first that works: a ready adb device (stale network entries dropped) →
 //! mDNS (`adb mdns services`, same network) → last working ip:port (state file) → the phone's
 //! Tailscale IP with the last known port (no shared LAN, e.g. eduroam).
+//! None of them (or no adb): the Shizuku route (`screen_session.rs`), scrcpy through the app's
+//! Shizuku helper over the daemon's Bluetooth link + TCP; needs no wireless debugging and no adb.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -49,6 +51,11 @@ pub enum ScreenError {
         code: Option<i32>,
         tail: String,
     },
+    /// Neither wireless debugging nor the Shizuku route reached the phone.
+    NoRoute {
+        adb: String,
+        shizuku: String,
+    },
 }
 
 impl fmt::Display for ScreenError {
@@ -92,6 +99,11 @@ impl fmt::Display for ScreenError {
                     (None, false) => Ok(()),
                 }
             }
+            ScreenError::NoRoute { adb, shizuku } => write!(
+                f,
+                "phone screen unavailable. Via the app (Shizuku): {shizuku}. Via wireless \
+                 debugging: {adb}"
+            ),
             ScreenError::Scrcpy { code, tail } => {
                 match code {
                     Some(2) => write!(f, "scrcpy: connection to the phone dropped (exit 2)")?,
@@ -616,21 +628,72 @@ async fn find_phone() -> Result<String> {
 }
 
 pub async fn run() -> Result<()> {
-    for (bin, package) in [("adb", "android-tools"), ("scrcpy", "scrcpy")] {
-        if !crate::actions::which(bin) {
-            return Err(ScreenError::Missing { bin, package }.into());
+    if !crate::actions::which("scrcpy") {
+        return Err(ScreenError::Missing {
+            bin: "scrcpy",
+            package: "scrcpy",
         }
+        .into());
     }
     let t = Instant::now();
-    let serial = find_phone().await?;
+    // Wireless debugging first (direct, no app involved); else the app's Shizuku helper.
+    let adb_err = if crate::actions::which("adb") {
+        match find_phone().await {
+            Ok(serial) => {
+                info!(
+                    serial,
+                    elapsed_ms = t.elapsed().as_millis() as u64,
+                    "screen: starting scrcpy (wireless debugging)"
+                );
+                return scrcpy(vec!["--serial".into(), serial], vec![], t).await;
+            }
+            Err(e) => format!("{e:#}"),
+        }
+    } else {
+        ScreenError::Missing {
+            bin: "adb",
+            package: "android-tools",
+        }
+        .to_string()
+    };
+    info!("screen: wireless debugging route failed ({adb_err}): trying the Shizuku route");
+    let relay = match shizuku_relay().await {
+        Ok(r) => r,
+        Err(e) => {
+            let err = ScreenError::NoRoute {
+                adb: adb_err,
+                shizuku: format!("{e:#}"),
+            };
+            warn!("screen: {err}");
+            return Err(err.into());
+        }
+    };
     info!(
-        serial,
+        port = relay.port,
         elapsed_ms = t.elapsed().as_millis() as u64,
-        "screen: starting scrcpy"
+        "screen: starting scrcpy (Shizuku route)"
     );
+    scrcpy(relay.scrcpy_args(), relay.env(), t).await
+    // relay dropped here: tunnel, shim socket and adb link go away with scrcpy
+}
+
+async fn shizuku_relay() -> Result<crate::screen_session::Relay> {
+    let info = crate::screen_session::request().await?;
+    crate::screen_session::Relay::start(info).await
+}
+
+/// Runs scrcpy with the route's `args` + `env` until it closes.
+async fn scrcpy(
+    mut args: Vec<String>,
+    env: Vec<(&'static str, std::ffi::OsString)>,
+    t: Instant,
+) -> Result<()> {
     // No --turn-screen-off: Rutger wants the phone screen to stay on (2026-12-06).
+    args.push("--stay-awake".into());
+    debug!(?args, "screen: scrcpy args");
     let mut child = Command::new("scrcpy")
-        .args(["--serial", &serial, "--stay-awake"])
+        .args(&args)
+        .envs(env)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -845,6 +908,13 @@ mod tests {
             "reachable via Tailscale (100.71.72.62) but its wireless debugging port is unknown"
         ));
         assert!(!s.contains("no address to try"));
+        let s = ScreenError::NoRoute {
+            adb: "phone not found".into(),
+            shizuku: "phone app v7 predates screen sessions (v8): update the app".into(),
+        }
+        .to_string();
+        assert!(s.contains("Via the app (Shizuku): phone app v7 predates"), "{s}");
+        assert!(s.ends_with("Via wireless debugging: phone not found"), "{s}");
         assert!(
             ScreenError::NotPaired {
                 addr: "1.2.3.4:5".into()
