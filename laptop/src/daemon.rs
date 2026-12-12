@@ -213,8 +213,9 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     for key in cfg.obsolete_keys() {
         warn!("config: `{key}` is obsolete (Bluetooth tethering is gone), ignored: remove it");
     }
+    // Hotspot connection checked on the first offline spell with a Wi-Fi device, not here:
+    // a wired desktop without Wi-Fi shouldn't warn about it at every start.
     let mut idle_mem = IdleMemory::default();
-    check_hotspot_conn(&cfg.hotspot_connection, &mut idle_mem).await;
     let addr = cfg
         .phone
         .parse()
