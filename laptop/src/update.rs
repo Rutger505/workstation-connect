@@ -280,6 +280,13 @@ pub fn may_install(target: &str, failed: Option<&Failed>, now: SystemTime) -> bo
     })
 }
 
+/// Path of the new binary when `cargo install` replaced the running one (/proc reports
+/// "<path> (deleted)"), else None.
+pub fn replaced_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.to_str()?.strip_suffix(" (deleted)").map(PathBuf::from)
+}
+
 /// The running binary; after `cargo install` replaced it, /proc reports "<path> (deleted)".
 fn current_exe() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|e| {
