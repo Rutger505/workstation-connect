@@ -1,5 +1,6 @@
 mod actions;
 mod btsock;
+mod clip;
 mod config;
 mod ctl;
 mod daemon;
