@@ -43,9 +43,11 @@ pub fn called_by_updater() -> bool {
 
 const REPO: &str = "Rutger505/workstation-connect";
 const GIT_URL: &str = "https://github.com/Rutger505/workstation-connect";
-const FIRST_CHECK: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
+/// Until the first check succeeds (boot: network/DNS not up yet) retries start here and double
+/// up to RETRY, so an update right after start isn't 5 min late.
+const STARTUP_RETRY: Duration = Duration::from_secs(5);
 /// A failed auto-update of a commit isn't retried for that commit within this time.
 pub const FAILED_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// Transient unit running the auto-update.
@@ -407,6 +409,17 @@ async fn wait_next(
     Wake::Timer
 }
 
+/// Wait after the `fails`-th failed check in a row: STARTUP_RETRY doubling up to RETRY until a
+/// check has succeeded since start, RETRY after that.
+fn retry_after(fails: u32, ever_ok: bool) -> Duration {
+    if ever_ok {
+        return RETRY;
+    }
+    STARTUP_RETRY
+        .saturating_mul(1 << fails.saturating_sub(1).min(16))
+        .min(RETRY)
+}
+
 /// Answers every pending check request, including those that came in during the check.
 fn answer(
     waiting: &mut Vec<CheckRequest>,
@@ -477,12 +490,14 @@ pub async fn watch(
         }
         report(None);
     } else {
-        let wake = wait_next(FIRST_CHECK, reconnected, &mut requests, &mut waiting).await;
-        debug!(?wake, "first update check");
+        debug!("first update check: right away");
     }
     // Last sha the compare API was asked about, and its answer.
     let mut checked: Option<(String, bool)> = None;
     let mut failed = load_failed();
+    // Failed checks in a row, and whether any check succeeded since start.
+    let mut fails: u32 = 0;
+    let mut ever_ok = false;
     loop {
         debug!(requests = waiting.len(), "checking for updates");
         let t = std::time::Instant::now();
@@ -493,6 +508,13 @@ pub async fn watch(
             "update check done"
         );
         report_check(Check::new(&res, SystemTime::now()));
+        if res.is_ok() {
+            if !ever_ok {
+                info!(failed_before = fails, "first update check since start succeeded");
+            }
+            ever_ok = true;
+            fails = 0;
+        }
         let wait = match res {
             Ok((_, false)) => {
                 debug!("workstation-connect up to date ({VERSION_LONG})");
@@ -547,12 +569,15 @@ pub async fn watch(
                 EVERY
             }
             Err(e) => {
+                fails += 1;
+                let wait = retry_after(fails, ever_ok);
                 warn!(
-                    "update check: {e:#}; retrying in {} min",
-                    RETRY.as_secs() / 60
+                    fails,
+                    "update check: {e:#}; retrying in {} s",
+                    wait.as_secs()
                 );
                 answer(&mut waiting, &mut requests);
-                RETRY
+                wait
             }
         };
         trace!(wait_secs = wait.as_secs(), "next update check");
@@ -754,6 +779,15 @@ async fn install() -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retry_fast_until_first_success() {
+        let secs = |n, ok| retry_after(n, ok).as_secs();
+        assert_eq!([1, 2, 3, 4].map(|n| secs(n, false)), [5, 10, 20, 40]);
+        assert_eq!(secs(7, false), 300);
+        assert_eq!(secs(100, false), 300);
+        assert_eq!(secs(1, true), 300);
+    }
 
     fn cmp(status: &str, files: &[&str]) -> Value {
         let files: Vec<_> = files.iter().map(|f| json!({"filename": f})).collect();
