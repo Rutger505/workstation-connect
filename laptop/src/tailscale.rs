@@ -13,7 +13,7 @@ pub const IFACE: &str = "tailscale0";
 
 /// Shown (tooltip, menu, selftest) while the phone reports its Tailscale app paused (v7 flag 32).
 pub const PAUSED_MSG: &str = "KDE Connect over Tailscale is down: Tailscale is paused on the phone \
-     (Extreme Battery Saver?). Unpause Tailscale or add it to the essential apps.";
+     (Extreme Battery Saver?). Unpause it there.";
 
 /// Tailscale's CGNAT range, 100.64.0.0/10.
 pub fn is_tailscale(ip: Ipv4Addr) -> bool {
