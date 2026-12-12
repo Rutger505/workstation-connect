@@ -1,4 +1,5 @@
 mod actions;
+mod adb_shim;
 mod btsock;
 mod config;
 mod ctl;
@@ -13,6 +14,7 @@ mod net;
 mod phone;
 mod proto;
 mod screen;
+mod screen_session;
 mod screenwire;
 mod sdp;
 mod selftest;
@@ -57,8 +59,14 @@ enum Command {
     Send { files: Vec<std::path::PathBuf> },
     /// Mount the phone's storage (sftp) and open it.
     Browse,
-    /// Phone screen in a window (scrcpy over wireless debugging).
+    /// Phone screen in a window (scrcpy over wireless debugging, else via the app's Shizuku helper).
     Screen,
+    /// Fake `adb` for scrcpy on the Shizuku route (also run as a symlink named `adb`).
+    #[command(hide = true)]
+    AdbShim {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// One-time kdeconnectd setup: notifications to phone, Bluetooth link, share folder.
     Setup,
     /// Check daemon, phone link, hotspot and KDE Connect step by step; upload the report + logs
@@ -108,6 +116,7 @@ impl Command {
             Command::Send { .. } => "send",
             Command::Browse => "browse",
             Command::Screen => "screen",
+            Command::AdbShim { .. } => "adb-shim",
             Command::Setup => "setup",
             Command::Selftest { .. } => "selftest",
             Command::Kdeconnect { .. } => "kdeconnect",
@@ -117,8 +126,47 @@ impl Command {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Logging for the fake adb: like an action (journal; stderr only on a terminal), since scrcpy
+/// reads its stdout.
+fn adb_shim(args: Vec<String>) -> ! {
+    let level = config::Config::load().ok().and_then(|c| c.log_level);
+    logging::init(logging::Kind::Action, level.as_deref());
+    let code = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map(|rt| rt.block_on(adb_shim::main(args)))
+        .unwrap_or_else(|e| {
+            error!("adb-shim: no tokio runtime: {e}");
+            1
+        });
+    std::process::exit(code)
+}
+
+fn lossy_args(skip: usize) -> Vec<String> {
+    std::env::args_os()
+        .skip(skip)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn main() -> Result<()> {
+    // Busybox style: scrcpy runs us as `adb` (symlink made by `screen`, Shizuku route).
+    let argv0 = std::env::args_os().next().unwrap_or_default();
+    if std::path::Path::new(&argv0).file_name() == Some(std::ffi::OsStr::new("adb")) {
+        adb_shim(lossy_args(1));
+    }
+    if let Some(cmd) = std::env::args_os().nth(1)
+        && cmd == "adb-shim"
+    {
+        adb_shim(lossy_args(2));
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     // TRANSITIONAL: see update::called_by_updater.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if matches!(&args[..], [a] if a == "--version" || a == "-V") && update::called_by_updater() {
@@ -183,6 +231,7 @@ async fn main() -> Result<()> {
         Command::Send { files } => actions::run(actions::Action::SendFiles, files).await,
         Command::Browse => actions::run(actions::Action::Browse, vec![]).await,
         Command::Screen => actions::run(actions::Action::Screen, vec![]).await,
+        Command::AdbShim { .. } => unreachable!("dispatched in main"),
         Command::Setup => actions::setup().await,
         Command::Update { pause } => update::run(pause).await,
         Command::Selftest {
