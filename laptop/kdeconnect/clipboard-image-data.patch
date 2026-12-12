@@ -4,7 +4,8 @@ them. Now: image payload → decoded and set as image data (image/png bytes + QI
 jpeg), temp dir deleted right away. Non-image file or decode failure: upstream's file URL (failure warns).
 Echo: m_currentContent = the image decoded from the offered PNG, so updateClipboard's compare skips it, also when a
 clipboard manager re-owns the selection. Stale own temp dirs (kdeconnect-clipboard-XXXXXX, upstream's
-<appname>-XXXXXX) are removed at start and on every receive. Upstream candidate.
+<appname>-XXXXXX) are removed at start and on every receive. Connect packet: sent only for text content (an image would go out as null and blank the phone's clipboard).
+Upstream candidate.
 
 diff --git a/plugins/clipboard/clipboardlistener.cpp b/plugins/clipboard/clipboardlistener.cpp
 index c9a40f6..d2e2831 100644
@@ -273,7 +274,7 @@ index 225d2c2..3dc82a1 100644
  #ifdef Q_OS_MAC
      QTimer m_clipboardMonitorTimer;
 diff --git a/plugins/clipboard/clipboardplugin.cpp b/plugins/clipboard/clipboardplugin.cpp
-index a33430c..fbb41e9 100644
+index a33430c..af02b11 100644
 --- a/plugins/clipboard/clipboardplugin.cpp
 +++ b/plugins/clipboard/clipboardplugin.cpp
 @@ -18,7 +18,7 @@
@@ -285,7 +286,20 @@ index a33430c..fbb41e9 100644
  #include <QUrl>
  #include <QVariant>
  #include <qloggingcategory.h>
-@@ -156,13 +156,17 @@ void ClipboardPlugin::receivePacket(const NetworkPacket &np)
+@@ -145,6 +145,12 @@ void ClipboardPlugin::sendConnectPacket()
+         // avoid sharing clipboard if the content is no need to share
+         return;
+     }
++    // workstation-connect: only text fits the connect packet's string field; an image
++    // (e.g. one received from the phone) would serialize as null and blank the phone's clipboard.
++    if (ClipboardListener::instance()->currentContent().typeId() != QMetaType::QString) {
++        qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Not sending clipboard on connect: content is not text";
++        return;
++    }
+ 
+     NetworkPacket np(PACKET_TYPE_CLIPBOARD_CONNECT,
+                      {{QStringLiteral("content"), ClipboardListener::instance()->currentContent()},
+@@ -156,13 +162,17 @@ void ClipboardPlugin::receivePacket(const NetworkPacket &np)
  {
      if (np.type() == PACKET_TYPE_CLIPBOARD_FILE) {
          if (np.hasPayload() && np.has(QStringLiteral("filename"))) {
@@ -307,7 +321,7 @@ index a33430c..fbb41e9 100644
                  return;
              }
              const QUrl destination = QUrl::fromLocalFile(filePath);
-@@ -171,8 +175,8 @@ void ClipboardPlugin::receivePacket(const NetworkPacket &np)
+@@ -171,8 +181,8 @@ void ClipboardPlugin::receivePacket(const NetworkPacket &np)
              job->setProperty("destUrl", destination.toString());
              job->setProperty("immediateProgressReporting", true);
  
