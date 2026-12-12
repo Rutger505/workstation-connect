@@ -201,13 +201,18 @@ impl RuntimeDir {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join(format!("workstation-connect-screen-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = base.join(format!(
+            "workstation-connect-screen-{}-{n}",
+            std::process::id()
+        ));
         if dir.exists() {
             debug!(dir = %dir.display(), "screen: removing a stale runtime dir");
             std::fs::remove_dir_all(&dir)
                 .with_context(|| format!("removing stale {}", dir.display()))?;
         }
-        std::os::unix::fs::DirBuilder::new()
+        std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
             .with_context(|| format!("creating {}", dir.display()))?;

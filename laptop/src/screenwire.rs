@@ -86,6 +86,7 @@ impl Hello {
         b
     }
 
+    #[cfg(test)]
     pub fn parse(b: &[u8; HELLO_LEN]) -> Result<Self> {
         ensure!(b[..4] == MAGIC, "not a screen session hello");
         ensure!(b[4] == VERSION, "unsupported wire version {}", b[4]);
@@ -340,6 +341,7 @@ where
 
 /// Server (phone) side, for tests and the fake phone: reads the hello, closes (Err) on a foreign
 /// session id, sends the nonce, checks AUTH. The caller answers OK/ERR.
+#[cfg(test)]
 pub async fn server_handshake<R, W>(
     mut rd: R,
     mut wr: W,
