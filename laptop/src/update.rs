@@ -2,6 +2,7 @@
 //! Installed = commit embedded by build.rs; latest = GitHub main. Only laptop/ changes count.
 //! Check: `git ls-remote` for main's sha (no API quota), GitHub compare API only for a sha not
 //! seen before (60 requests/h unauthenticated, shared per IP).
+//! Trigger: push notices via ntfy (`push.rs`), network reconnects, requests; slow poll as fallback.
 //! Auto-update: `workstation-connect update` in its own transient unit (`systemd-run --user`), outside the
 //! daemon's cgroup: the update restarts the daemon unit, which would kill a child of it.
 
@@ -13,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::sync::Notify;
 use tracing::{debug, error, info, trace, warn};
+
+pub mod push;
 
 pub const COMMIT: &str = env!("WSCONNECT_COMMIT");
 /// User-facing version "v<n>" (see build.rs), "unknown" without git history.
@@ -43,7 +46,8 @@ pub fn called_by_updater() -> bool {
 
 const REPO: &str = "Rutger505/workstation-connect";
 const GIT_URL: &str = "https://github.com/Rutger505/workstation-connect";
-const EVERY: Duration = Duration::from_secs(5 * 60);
+/// Fallback poll: pushes arrive via ntfy (`push.rs`).
+const EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 /// Until the first check succeeds (boot: network/DNS not up yet) retries start here and double
 /// up to RETRY, so an update right after start isn't 5 min late.
@@ -375,13 +379,16 @@ enum Wake {
     Timer,
     Reconnected,
     Requested,
+    /// Push to main or (re)connect of the ntfy stream.
+    Pushed,
 }
 
 /// Sleeps `wait` (wall clock, see TICK), cut short by a network (re)connect (after a settle
-/// time) or a check request (at once). Requests land in `waiting`.
+/// time), a push notice or a check request (at once). Requests land in `waiting`.
 async fn wait_next(
     wait: Duration,
     reconnected: &Notify,
+    pushed: &Notify,
     requests: &mut tokio::sync::mpsc::Receiver<CheckRequest>,
     waiting: &mut Vec<CheckRequest>,
 ) -> Wake {
@@ -401,6 +408,7 @@ async fn wait_next(
                     open = false;
                 }
             },
+            _ = pushed.notified() => return Wake::Pushed,
             _ = reconnected.notified() => {
                 // Connect events come in bursts (primary + connectivity): settle, then drop
                 // the stored permit so the burst gives one check. A request ends the settle.
@@ -468,7 +476,8 @@ async fn check_once(checked: &mut Option<(String, bool)>) -> Result<(String, boo
 
 /// Daemon task: reports the outdated state on every successful check (None: up to date) and
 /// every check's outcome. Errors keep the old outdated state. Never runs for builds without a
-/// known commit. Checks every EVERY, after a network (re)connect (`reconnected`, short settle)
+/// known commit. Checks every EVERY, after a network (re)connect (`reconnected`, short settle),
+/// on a push notice (`pushed`, see push.rs; one during a check gives one more check after it)
 /// and on request (`requests`, answered once the result is reported). `auto`: install right
 /// away in unit workstation-connect-update; `on_failed` runs after a failed auto-update.
 pub async fn watch(
@@ -477,6 +486,7 @@ pub async fn watch(
     report_check: impl Fn(Check),
     on_failed: impl Fn(),
     reconnected: &Notify,
+    pushed: &Notify,
     mut requests: tokio::sync::mpsc::Receiver<CheckRequest>,
 ) {
     if COMMIT == "unknown" {
@@ -588,11 +598,12 @@ pub async fn watch(
             }
         };
         trace!(wait_secs = wait.as_secs(), "next update check");
-        let wake = wait_next(wait, reconnected, &mut requests, &mut waiting).await;
+        let wake = wait_next(wait, reconnected, pushed, &mut requests, &mut waiting).await;
         match wake {
             Wake::Timer => trace!("update check: interval"),
             Wake::Reconnected => debug!("network (re)connected: checking for updates"),
             Wake::Requested => debug!("update check requested"),
+            Wake::Pushed => debug!("push notice: checking for updates"),
         }
     }
 }
@@ -866,7 +877,14 @@ mod tests {
         let mut waiting = Vec::new();
         let (a, a_rx) = tokio::sync::oneshot::channel();
         tx.send(a).await.unwrap();
-        let wake = wait_next(Duration::from_secs(3600), &notify, &mut rx, &mut waiting).await;
+        let wake = wait_next(
+            Duration::from_secs(3600),
+            &notify,
+            &notify,
+            &mut rx,
+            &mut waiting,
+        )
+        .await;
         assert_eq!(wake, Wake::Requested);
         // One more arrives during the check: answered too.
         let (b, b_rx) = tokio::sync::oneshot::channel();
@@ -877,7 +895,14 @@ mod tests {
         b_rx.await.unwrap();
         // Closed channel: no busy loop, the timer still ends the wait.
         drop(tx);
-        let wake = wait_next(Duration::from_millis(20), &notify, &mut rx, &mut waiting).await;
+        let wake = wait_next(
+            Duration::from_millis(20),
+            &notify,
+            &notify,
+            &mut rx,
+            &mut waiting,
+        )
+        .await;
         assert_eq!(wake, Wake::Timer);
     }
 
