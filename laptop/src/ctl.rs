@@ -149,7 +149,8 @@ fn mode_of(v: &Value) -> Option<Mode> {
     serde_json::from_value(v.get("mode")?.clone()).ok()
 }
 
-const BARS: [&str; 5] = ["▁", "▂", "▄", "▆", "█"];
+/// Phone signal 0-4: Nerd Font `md-network_strength_{outline,1..4}` (cellular wedge).
+const SIGNAL: [&str; 5] = ["󰣾", "󰣴", "󰣶", "󰣸", "󰣺"];
 
 /// Omarchy's waybar battery icons (config/waybar/config.jsonc, `battery.format-icons`).
 const BATTERY: [&str; 10] = ["󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"];
@@ -202,7 +203,7 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
         text.push_str(&format!(" {} {b}%", battery_icon(b, charging)));
     }
     if let Some(s) = signal {
-        text.push_str(&format!(" {}", BARS[s.clamp(0, 4) as usize]));
+        text.push_str(&format!(" {}", SIGNAL[s.clamp(0, 4) as usize]));
     }
     let update = daemon
         .map(|v| &v["update"])
@@ -369,7 +370,7 @@ mod tests {
             "phone": {"connected": true, "state": {"shizuku": true, "hotspot": true,
             "wanted": true, "error": false, "battery": 81, "signal": 3}}});
         let w = format_waybar(Some(&v), &KdeView::Unknown);
-        assert_eq!(w["text"], "󰀂 󰂂 81% ▆");
+        assert_eq!(w["text"], "󰀂 󰂂 81% 󰣸");
         assert_eq!(w["class"], "tethered");
     }
 
@@ -378,14 +379,14 @@ mod tests {
         let mut v = json!({"mode": "idle", "paused": false, "phone": {"connected": false, "state": null},
             "update": {"installed": "abc1234", "latest": "def5678"}});
         let w = format_waybar(Some(&v), &kde_phone(true));
-        assert_eq!(w["text"], "󰄜 󰂉 55% ▄ 󰚰");
+        assert_eq!(w["text"], "󰄜 󰂉 55% 󰣶 󰚰");
         assert_eq!(w["class"], json!(["idle", "outdated"]));
         assert!(w["tooltip"].as_str().unwrap().contains(
             "workstation-connect update: abc1234 → def5678 (workstation-connect update)"
         ));
         v["update"]["state"] = json!("updating");
         let w = format_waybar(Some(&v), &kde_phone(true));
-        assert_eq!(w["text"], "󰄜 󰂉 55% ▄ 󰚰");
+        assert_eq!(w["text"], "󰄜 󰂉 55% 󰣶 󰚰");
         assert_eq!(w["class"], json!(["idle", "outdated", "updating"]));
         assert!(
             w["tooltip"]
@@ -399,7 +400,7 @@ mod tests {
         assert!(w["tooltip"].as_str().unwrap().contains("def5678 failed"));
         v["update"] = Value::Null;
         let w = format_waybar(Some(&v), &kde_phone(true));
-        assert_eq!(w["text"], "󰄜 󰂉 55% ▄");
+        assert_eq!(w["text"], "󰄜 󰂉 55% 󰣶");
         assert_eq!(w["class"], "idle");
         assert!(!w["tooltip"].as_str().unwrap().contains("update"));
     }
@@ -417,7 +418,7 @@ mod tests {
         v["kde_health"]["restart_error"] = json!("systemctl: boom");
         let w = format_waybar(Some(&v), &kde_phone(true));
         assert_eq!(w["class"], "idle");
-        assert_eq!(w["text"], "󰄜 󰂉 55% ▄");
+        assert_eq!(w["text"], "󰄜 󰂉 55% 󰣶");
         assert!(
             w["tooltip"]
                 .as_str()
@@ -435,7 +436,7 @@ mod tests {
             "phone": {"connected": true, "state": {"battery": 55, "signal": 2, "shizuku": true}},
             "tailscale": {"laptop": "100.64.0.1", "phone": "100.64.0.2", "phone_paused": true}});
         let w = format_waybar(Some(&v), &kde_phone(false));
-        assert_eq!(w["text"], "󰄜 󰁿 55% ▄ 󰀦");
+        assert_eq!(w["text"], "󰄜 󰁿 55% 󰣶 󰀦");
         assert_eq!(w["class"], json!(["idle", "tailscale-paused"]));
         assert!(
             w["tooltip"]
@@ -487,7 +488,7 @@ mod tests {
         let v = json!({"mode": "idle", "paused": false,
             "phone": {"connected": false, "state": null, "problem": "service_missing"}});
         let w = format_waybar(Some(&v), &kde_phone(true));
-        assert_eq!(w["text"], "󰄜 󰂉 55% ▄ 󰀦");
+        assert_eq!(w["text"], "󰄜 󰂉 55% 󰣶 󰀦");
         assert_eq!(w["class"], json!(["idle", "service-missing"]));
         assert!(
             w["tooltip"]
@@ -512,7 +513,7 @@ mod tests {
         let v =
             json!({"mode": "idle", "paused": false, "phone": {"connected": false, "state": null}});
         let w = format_waybar(Some(&v), &kde_phone(true));
-        assert_eq!(w["text"], "󰄜 󰂉 55% ▄");
+        assert_eq!(w["text"], "󰄜 󰂉 55% 󰣶");
         assert_eq!(w["class"], "idle");
         assert!(
             w["tooltip"]
@@ -538,7 +539,7 @@ mod tests {
     fn daemon_down_still_shows_kde() {
         let w = format_waybar(None, &kde_phone(true));
         assert_eq!(w["class"], "down");
-        assert_eq!(w["text"], "󰄜 󰂉 55% ▄");
+        assert_eq!(w["text"], "󰄜 󰂉 55% 󰣶");
         assert_eq!(format_waybar(None, &kde_phone(false))["text"], "󰄜");
     }
 
