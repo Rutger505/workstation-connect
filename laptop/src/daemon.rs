@@ -278,6 +278,10 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     let c = ctx.clone();
     let reconnected = Arc::new(tokio::sync::Notify::new());
     let r = reconnected.clone();
+    let pushed = Arc::new(tokio::sync::Notify::new());
+    if crate::update::COMMIT != "unknown" {
+        crate::update::push::spawn(pushed.clone());
+    }
     let auto = ctx.cfg.auto_update;
     let up = ctx.uploader.clone();
     tokio::spawn(
@@ -288,6 +292,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
                 |check| c.set(|s| s.update_check = Some(check)),
                 || up.trigger(Reason::Update),
                 &r,
+                &pushed,
                 check_requests,
             )
             .await

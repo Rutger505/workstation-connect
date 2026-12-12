@@ -11,7 +11,7 @@ Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGEN
 - Check: `cd laptop && cargo test && cargo clippy` (clean), `cargo build --release`.
 - **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys).
 - **Protocol** change: README section + `proto.rs` + app's `Proto.kt` together; bump `VERSION` in `Proto.kt` (phone reports it). Cmds 2/4 and flag 2 retired: never reuse.
-- `build.rs` embeds the git commit; the update check only counts `laptop/` changes.
+- `build.rs` embeds the git commit; the update check only counts `laptop/` changes. Triggered by pushes (GitHub webhook → ntfy topic, `update/push.rs`), 30 min poll = fallback only.
 - KDE Connect via D-Bus in `laptop/src/kde.rs`; API = kdeconnect-kde `core/*.h`, `plugins/*plugin.h` (Q_SCRIPTABLE/Q_PROPERTY).
 - Rename `wsconnect` → `workstation-connect` is TRANSITIONAL (shim `src/bin/wsconnect.rs`, `src/migrate.rs`): remove once the laptop runs `workstation-connect.service` (README CLI section).
 - Laptop install for real: dev-env optional group `workstation-connect` (`install/optional/workstation-connect.sh`). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
