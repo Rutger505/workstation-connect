@@ -1,0 +1,334 @@
+workstation-connect: images received from the phone's clipboard went on the laptop clipboard only as a file:// URL
+to a /tmp dir that was never deleted; clipboard histories that keep only text + image/* (Omarchy's cliphist) skipped
+them. Now: image payload → decoded and set as image data (image/png bytes + QImage, every image/* offered, also for
+jpeg), temp dir deleted right away. Non-image file or decode failure: upstream's file URL (failure warns).
+Echo: m_currentContent = the image decoded from the offered PNG, so updateClipboard's compare skips it, also when a
+clipboard manager re-owns the selection. Stale own temp dirs (kdeconnect-clipboard-XXXXXX, upstream's
+<appname>-XXXXXX) are removed at start and on every receive. Connect packet: sent only for text content (an image would go out as null and blank the phone's clipboard).
+Upstream candidate.
+
+diff --git a/plugins/clipboard/clipboardlistener.cpp b/plugins/clipboard/clipboardlistener.cpp
+index c9a40f6..d2e2831 100644
+--- a/plugins/clipboard/clipboardlistener.cpp
++++ b/plugins/clipboard/clipboardlistener.cpp
+@@ -10,16 +10,44 @@
+ 
+ #include <KSystemClipboard>
+ 
++#include <QBuffer>
+ #include <QDateTime>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
+ #include <QImage>
++#include <QImageReader>
+ #include <QMimeData>
+ #include <QPixmap>
+ #include <QStringLiteral>
++#include <QTemporaryDir>
+ #include <QUrl>
+ #include <QVariant>
+ #include <QtCore>
+ #include <QtWidgets/qapplication.h>
+ 
++#ifdef Q_OS_UNIX
++#include <unistd.h>
++#endif
++
++namespace
++{
++// Template of createReceiveDir; before workstation-connect's patch: QTemporaryDir's default (see isOwnReceiveDir).
++const QLatin1String RECEIVE_DIR_PREFIX("kdeconnect-clipboard-");
++constexpr qsizetype RECEIVE_DIR_RANDOM = 6; // QTemporaryDir's XXXXXX
++
++bool isOwnReceiveDir(const QString &name)
++{
++    if (name.startsWith(RECEIVE_DIR_PREFIX)) {
++        return name.size() == RECEIVE_DIR_PREFIX.size() + RECEIVE_DIR_RANDOM;
++    }
++    // Upstream's <applicationName>-XXXXXX: this plugin is the only QTemporaryDir user in kdeconnectd.
++    const QString app = QCoreApplication::applicationName();
++    const QString legacy = app + QLatin1Char('-');
++    return !app.isEmpty() && name.startsWith(legacy) && name.size() == legacy.size() + RECEIVE_DIR_RANDOM;
++}
++}
++
+ QVariant ClipboardListener::currentContent()
+ {
+     return m_currentContent;
+@@ -61,6 +89,8 @@ ClipboardListener::ClipboardListener()
+     m_clipboardMonitorTimer.start(1000); // Refresh 1s
+ #endif
+     connect(clipboard, &KSystemClipboard::changed, this, &ClipboardListener::updateClipboard);
++    // Leftovers of earlier runs (upstream never deleted received files).
++    removeStaleReceiveDirs();
+ }
+ 
+ void ClipboardListener::updateClipboard(QClipboard::Mode mode)
+@@ -117,24 +147,157 @@ void ClipboardListener::setText(const QString &content)
+     clipboard->setMimeData(mime, QClipboard::Clipboard);
+ }
+ 
+-void ClipboardListener::setFile(const KJob *job)
++void ClipboardListener::setFile(const KJob *job, const QString &dir)
+ {
++    m_pendingDirs.remove(dir);
+     const auto *ftjob = qobject_cast<const FileTransferJob *>(job);
+-    if (ftjob && !job->error()) {
+-        QUrl url = ftjob->destination();
++    if (!ftjob || job->error()) {
++        qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not receive the clipboard file:" << (job ? job->errorString() : QString());
++        dropReceiveDir(dir);
++        return;
++    }
+ 
+-        if (url.isEmpty()) {
+-            qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not open the image for clipboard";
+-            return;
++    QUrl url = ftjob->destination();
++    if (url.isEmpty()) {
++        qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Received clipboard file has no destination";
++        dropReceiveDir(dir);
++        return;
++    }
++
++    if (setImage(url.toLocalFile())) {
++        // Image is in memory now; the file was only the transfer target.
++        dropReceiveDir(dir);
++        return;
++    }
++
++    refreshContent(url, ClipboardContentType::ClipboardContentTypeFile);
++
++    auto mime = new QMimeData;
++    mime->setUrls({url});
++    clipboard->setMimeData(mime, QClipboard::Clipboard);
++}
++
++// Images go on the clipboard as image data (image/png + Qt image, so every image/* is offered): clipboard
++// histories keeping only text + image/* (cliphist) skipped the file URL upstream set. false = not an
++// image or not decodable: the caller sets the file URL as upstream.
++bool ClipboardListener::setImage(const QString &path)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly)) {
++        qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not open the received clipboard file, using its URL:" << file.errorString();
++        return false;
++    }
++    const QByteArray bytes = file.readAll();
++    file.close();
++
++    QBuffer source;
++    source.setData(bytes);
++    source.open(QIODevice::ReadOnly);
++    QImageReader reader(&source);
++    reader.setAutoTransform(true); // EXIF orientation of phone photos
++    const QByteArray format = reader.format();
++    if (format.isEmpty()) {
++        qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Received clipboard file is no image, using its URL:" << bytes.size() << "bytes";
++        return false;
++    }
++    const QImage decoded = reader.read();
++    if (decoded.isNull()) {
++        qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not decode the received clipboard image, using its URL:" << format << bytes.size()
++                                               << "bytes:" << reader.errorString();
++        return false;
++    }
++
++    QByteArray png;
++    if (format == "png" && reader.transformation() == QImageIOHandler::TransformationNone) {
++        png = bytes;
++    } else {
++        QBuffer out(&png);
++        out.open(QIODevice::WriteOnly);
++        if (!decoded.save(&out, "PNG")) {
++            qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not encode the received clipboard image as PNG, using its URL:" << format
++                                                   << decoded.size();
++            return false;
+         }
++    }
++    // The image decoded from the PNG we offer: a clipboard manager that takes over the selection hands
++    // back the same pixels + format, so updateClipboard's compare with m_currentContent still sees it as
++    // ours and doesn't send it back to the phone.
++    const QImage image = QImage::fromData(png, "PNG");
++    if (image.isNull()) {
++        qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not decode the PNG of the received clipboard image, using its URL:" << png.size() << "bytes";
++        return false;
++    }
++
++    qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Received clipboard image:" << format << bytes.size() << "bytes," << image.width() << "x" << image.height()
++                                         << "-> PNG" << png.size() << "bytes";
++    refreshContent(image, ClipboardContentType::ClipboardContentTypeFile);
++
++    auto mime = new QMimeData;
++    mime->setData(QStringLiteral("image/png"), png); // served as is, no re-encode per paste
++    mime->setImageData(image);
++    clipboard->setMimeData(mime, QClipboard::Clipboard);
++    return true;
++}
+ 
+-        refreshContent(url, ClipboardContentType::ClipboardContentTypeFile);
++QString ClipboardListener::createReceiveDir()
++{
++    removeStaleReceiveDirs();
++    QTemporaryDir dir(QDir::tempPath() + QLatin1Char('/') + RECEIVE_DIR_PREFIX + QStringLiteral("XXXXXX"));
++    if (!dir.isValid()) {
++        qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not create a temp dir for a clipboard file:" << dir.errorString();
++        return {};
++    }
++    dir.setAutoRemove(false);
++    const QString path = QDir::cleanPath(dir.path());
++    m_pendingDirs.insert(path);
++    return path;
++}
+ 
+-        auto mime = new QMimeData;
+-        mime->setUrls({url});
+-        clipboard->setMimeData(mime, QClipboard::Clipboard);
++void ClipboardListener::dropReceiveDir(const QString &dir)
++{
++    if (dir.isEmpty()) {
++        return;
++    }
++    m_pendingDirs.remove(dir);
++    if (QDir(dir).removeRecursively()) {
++        qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Removed clipboard temp dir" << dir;
+     } else {
+-        qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not receive the image for clipboard";
++        qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not remove clipboard temp dir" << dir;
++    }
++}
++
++// Keeps dirs with a running transfer and the one behind a file URL that is still our clipboard content.
++void ClipboardListener::removeStaleReceiveDirs()
++{
++    QString current;
++    if (m_currentContent.typeId() == QMetaType::QUrl && m_currentContent.toUrl().isLocalFile()) {
++        current = QDir::cleanPath(QFileInfo(m_currentContent.toUrl().toLocalFile()).absolutePath());
++    }
++
++    const QFileInfoList entries = QDir(QDir::tempPath()).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks | QDir::Hidden);
++    int removed = 0;
++    for (const QFileInfo &entry : entries) {
++        if (!isOwnReceiveDir(entry.fileName())) {
++            continue;
++        }
++#ifdef Q_OS_UNIX
++        if (entry.ownerId() != ::getuid()) {
++            continue;
++        }
++#endif
++        const QString path = QDir::cleanPath(entry.absoluteFilePath());
++        if (m_pendingDirs.contains(path) || (!current.isEmpty() && (current == path || current.startsWith(path + QLatin1Char('/'))))) {
++            qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Keeping clipboard temp dir in use" << path;
++            continue;
++        }
++        if (QDir(path).removeRecursively()) {
++            removed++;
++        } else {
++            qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not remove stale clipboard temp dir" << path;
++        }
++    }
++    if (removed > 0) {
++        qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Removed" << removed << "stale clipboard temp dirs";
+     }
+ }
+ 
+diff --git a/plugins/clipboard/clipboardlistener.h b/plugins/clipboard/clipboardlistener.h
+index 225d2c2..3dc82a1 100644
+--- a/plugins/clipboard/clipboardlistener.h
++++ b/plugins/clipboard/clipboardlistener.h
+@@ -10,6 +10,7 @@
+ #include <QClipboard>
+ #include <QObject>
+ #include <QPointer>
++#include <QSet>
+ #include <QVariant>
+ 
+ #ifdef Q_OS_MAC
+@@ -46,7 +47,13 @@ public:
+     static ClipboardListener *instance();
+ 
+     void setText(const QString &content);
+-    void setFile(const KJob *job);
++    // dir: from createReceiveDir, released here.
++    void setFile(const KJob *job, const QString &dir);
++
++    // Fresh temp dir for a received clipboard file (empty on failure); removes stale ones first.
++    QString createReceiveDir();
++    // Forgets and deletes a dir from createReceiveDir.
++    void dropReceiveDir(const QString &dir);
+ 
+     QVariant currentContent();
+     ClipboardContentType currentContentType();
+@@ -57,6 +64,11 @@ Q_SIGNALS:
+ 
+ private:
+     void updateClipboard(QClipboard::Mode mode);
++    bool setImage(const QString &path);
++    void removeStaleReceiveDirs();
++
++    // createReceiveDir dirs whose transfer is still running.
++    QSet<QString> m_pendingDirs;
+ 
+ #ifdef Q_OS_MAC
+     QTimer m_clipboardMonitorTimer;
+diff --git a/plugins/clipboard/clipboardplugin.cpp b/plugins/clipboard/clipboardplugin.cpp
+index a33430c..af02b11 100644
+--- a/plugins/clipboard/clipboardplugin.cpp
++++ b/plugins/clipboard/clipboardplugin.cpp
+@@ -18,7 +18,7 @@
+ #include <QImage>
+ #include <QMimeType>
+ #include <QObject>
+-#include <QTemporaryDir>
++#include <QDir>
+ #include <QUrl>
+ #include <QVariant>
+ #include <qloggingcategory.h>
+@@ -145,6 +145,12 @@ void ClipboardPlugin::sendConnectPacket()
+         // avoid sharing clipboard if the content is no need to share
+         return;
+     }
++    // workstation-connect: only text fits the connect packet's string field; an image
++    // (e.g. one received from the phone) would serialize as null and blank the phone's clipboard.
++    if (ClipboardListener::instance()->currentContent().typeId() != QMetaType::QString) {
++        qCDebug(KDECONNECT_PLUGIN_CLIPBOARD) << "Not sending clipboard on connect: content is not text";
++        return;
++    }
+ 
+     NetworkPacket np(PACKET_TYPE_CLIPBOARD_CONNECT,
+                      {{QStringLiteral("content"), ClipboardListener::instance()->currentContent()},
+@@ -156,13 +162,17 @@ void ClipboardPlugin::receivePacket(const NetworkPacket &np)
+ {
+     if (np.type() == PACKET_TYPE_CLIPBOARD_FILE) {
+         if (np.hasPayload() && np.has(QStringLiteral("filename"))) {
+-            QTemporaryDir tmpDir;
+-            tmpDir.setAutoRemove(false);
++            ClipboardListener *listener = ClipboardListener::instance();
++            const QString dir = listener->createReceiveDir();
++            if (dir.isEmpty()) {
++                return;
++            }
+ 
+             const auto filename = np.get<QString>(QStringLiteral("filename"));
+-            const QString filePath = QDir::cleanPath(tmpDir.filePath(filename));
+-            if (!filePath.startsWith(tmpDir.path() + QStringLiteral("/"))) {
++            const QString filePath = QDir::cleanPath(dir + QLatin1Char('/') + filename);
++            if (!filePath.startsWith(dir + QStringLiteral("/"))) {
+                 qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Directory traversal detected";
++                listener->dropReceiveDir(dir);
+                 return;
+             }
+             const QUrl destination = QUrl::fromLocalFile(filePath);
+@@ -171,8 +181,8 @@ void ClipboardPlugin::receivePacket(const NetworkPacket &np)
+             job->setProperty("destUrl", destination.toString());
+             job->setProperty("immediateProgressReporting", true);
+ 
+-            connect(job, &KJob::result, this, [](KJob *job) -> void {
+-                ClipboardListener::instance()->setFile(job);
++            connect(job, &KJob::result, this, [dir](KJob *job) -> void {
++                ClipboardListener::instance()->setFile(job, dir);
+             });
+ 
+             job->start();
