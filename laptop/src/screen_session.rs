@@ -595,6 +595,16 @@ mod tests {
 
     /// Fake Shizuku helper: control (PUSH/START/OUT/EXIT/STOP) + echoing streams.
     async fn fake_phone(l: TcpListener, events: mpsc::UnboundedSender<String>, exit: Arc<Notify>) {
+        fake_phone_with(l, events, exit, false).await
+    }
+
+    /// `dummy`: stream 0 starts with the byte scrcpy's forward tunnel waits for.
+    async fn fake_phone_with(
+        l: TcpListener,
+        events: mpsc::UnboundedSender<String>,
+        exit: Arc<Notify>,
+        dummy: bool,
+    ) {
         loop {
             let (s, _) = l.accept().await.unwrap();
             let (events, exit) = (events.clone(), exit.clone());
@@ -636,6 +646,9 @@ mod tests {
                     },
                     Kind::Stream(i) => {
                         events.send(format!("stream {i}")).unwrap();
+                        if dummy && i == 0 {
+                            tx.send(rec::DATA, &[0]).await.unwrap();
+                        }
                         while let Some((ty, b)) = rx.recv().await.unwrap() {
                             assert_eq!(ty, rec::DATA);
                             assert!(b.len() <= MAX_DATA);
@@ -779,5 +792,55 @@ mod tests {
         .err()
         .unwrap();
         assert!(e.to_string().contains("phone unreachable"), "{e:#}");
+    }
+
+    /// The real scrcpy against the fake phone: its adb usage must stay what the shim answers.
+    /// `WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test real_scrcpy -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs scrcpy + WSC_TEST_BIN=<built workstation-connect binary>"]
+    async fn real_scrcpy() {
+        let bin = std::env::var("WSC_TEST_BIN").expect("WSC_TEST_BIN");
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (etx, mut ev) = mpsc::unbounded_channel();
+        tokio::spawn(fake_phone_with(l, etx, Arc::new(Notify::new()), true));
+        let info = SessionInfo::new(SESSION, port, KEY, vec![Ipv4Addr::LOCALHOST]);
+        let (addr, ctrl) = connect_control(&info).await.unwrap();
+        let relay = Relay::start_with(info, addr, ctrl, Path::new(&bin)).await.unwrap();
+        let rec = std::env::temp_dir().join(format!("wsc-test-{}.mkv", std::process::id()));
+        let mut scrcpy = tokio::process::Command::new("scrcpy")
+            .args(relay.scrcpy_args())
+            // recording keeps the video socket without a display; it never gets that far
+            .args(["--no-window", "--no-audio", "--stay-awake"])
+            .arg(format!("--record={}", rec.display()))
+            .envs(relay.env())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let next = async |ev: &mut mpsc::UnboundedReceiver<String>| {
+            tokio::time::timeout(Duration::from_secs(20), ev.recv())
+                .await
+                .expect("fake phone event")
+                .unwrap()
+        };
+        let jar = std::fs::metadata("/usr/share/scrcpy/scrcpy-server").unwrap().len();
+        assert_eq!(next(&mut ev).await, format!("push {jar}"));
+        // scrcpy opens the tunnel while `adb shell` starts: START and streams interleave.
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.push(next(&mut ev).await);
+        }
+        let start = got.iter().find(|e| e.starts_with("start ")).expect("START");
+        assert!(start.starts_with("start 5.0.1\0scid="), "{start:?}");
+        assert!(start.contains("\0tunnel_forward=true"), "{start:?}");
+        assert!(start.contains("\0stay_awake=true"), "{start:?}");
+        let streams: Vec<_> = got.iter().filter(|e| e.starts_with("stream ")).collect();
+        assert_eq!(streams, ["stream 0", "stream 1"]);
+        // graceful quit (SIGKILL would orphan its `adb shell`): scrcpy ends the shim → STOP
+        let pid = scrcpy.id().unwrap() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        assert_eq!(next(&mut ev).await, "stop");
+        scrcpy.wait().await.unwrap();
+        let _ = std::fs::remove_file(&rec);
     }
 }
