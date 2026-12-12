@@ -182,6 +182,8 @@ becomes `["<class>", "outdated"]`.
   `~/.local/state/workstation-connect/update.failed`), menu gets **Update workstation-connect**. Log:
   `journalctl --user -u workstation-connect-update`.
 - `auto_update = false`: only the marker; menu gets **Update workstation-connect**.
+After an update the running `workstation-connect waybar` re-execs the new binary (same pid + stdout) once the
+daemon restart ends its watch: new bar output without restarting waybar or the Omarchy shell.
 kdeconnectd hung (watchdog, below): text gets `󰄢`, class adds `kde-hung`, tooltip + menu info line
 say so.
 Phone not paired over classic Bluetooth (or bond lost): text gets `󰀦`, class `not-paired`; pair it

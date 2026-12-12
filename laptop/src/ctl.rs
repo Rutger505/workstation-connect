@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 pub async fn request(cmd: &str) -> Result<String> {
     let t = std::time::Instant::now();
@@ -57,11 +57,29 @@ async fn kde_view(kde: &mut Option<Kde>, want: Option<&str>) -> KdeView {
     }
 }
 
+/// An update replaces the binary and restarts the daemon, which ends our watch. The bar keeps this
+/// process (waybar never restarts a streaming module), so exec the new binary in place: same pid +
+/// stdout, no bar/shell restart needed. Failure (binary gone, not replaced) is warned once.
+fn reexec_if_updated(failed: &mut bool) {
+    use std::os::unix::process::CommandExt;
+    let Some(exe) = crate::update::replaced_exe() else {
+        return;
+    };
+    if *failed {
+        return;
+    }
+    info!(exe = %exe.display(), old = crate::update::COMMIT, "waybar: binary updated, re-executing");
+    let e = std::process::Command::new(&exe).arg("waybar").exec();
+    warn!(exe = %exe.display(), "waybar: re-exec after update failed, keeping old binary: {e}");
+    *failed = true;
+}
+
 /// Streams waybar JSON (return-type json) forever: daemon status (Bluetooth link/hotspot) merged with
 /// KDE Connect (polled every 5 s). Survives daemon and kdeconnectd restarts.
 pub async fn waybar() -> Result<()> {
     let (daemon_tx, mut daemon_rx) = watch::channel::<Option<Value>>(None);
     tokio::spawn(async move {
+        let mut reexec_failed = false;
         loop {
             match UnixStream::connect(socket_path()).await {
                 Ok(mut s) => match s.write_all(b"watch\n").await {
@@ -94,6 +112,7 @@ pub async fn waybar() -> Result<()> {
                 Err(e) => trace!("waybar: daemon socket: {e}"),
             }
             daemon_tx.send_replace(None);
+            reexec_if_updated(&mut reexec_failed);
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
