@@ -169,7 +169,8 @@ journalctl --user -fu workstation-connect
 Phone battery/signal come from the Bluetooth link when in reach, else from KDE Connect.
 CSS classes: `idle`, `nophone`, `offline`, `activating` (also during a selftest), `tethered`, `paused`, `down`
 (extra flag classes below, e.g. `tailscale-paused`: see How it works).
-Outdated install (GitHub main has newer `laptop/` commits): daemon checks every 5 min, on every
+Outdated install (GitHub main has newer `laptop/` commits): daemon checks right at start (failed checks
+retried after 5 s, doubling up to 5 min, until one succeeds: boot without DNS yet), then every 5 min, on every
 network reconnect and when the menu opens, via `git ls-remote` (no API quota); the GitHub compare API only for a main sha it
 hasn't seen yet (60 requests/h per IP). Text gets `󰚰`, tooltip shows `installed → latest`, class
 becomes `["<class>", "outdated"]`.
