@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 pub const BUILD_UNIT: &str = "workstation-connect-kdeconnect-build";
 
 /// (file name, content, mode). The build script hashes exactly these bytes.
-const FILES: [(&str, &str, u32); 6] = [
+const FILES: [(&str, &str, u32); 7] = [
     ("pin", include_str!("../kdeconnect/pin"), 0o644),
     (
         "bluetooth-no-discovery-while-linked.patch",
@@ -29,6 +29,11 @@ const FILES: [(&str, &str, u32); 6] = [
     (
         "mousepad-eis-modifiers.patch",
         include_str!("../kdeconnect/mousepad-eis-modifiers.patch"),
+        0o644,
+    ),
+    (
+        "clipboard-image-data.patch",
+        include_str!("../kdeconnect/clipboard-image-data.patch"),
         0o644,
     ),
     ("deps", include_str!("../kdeconnect/deps"), 0o644),
@@ -711,6 +716,13 @@ mod tests {
         // The script's recipe() hashes exactly these files, by name in its own dir.
         for (n, _, _) in FILES {
             assert!(build.contains(n), "{n}");
+        }
+        // …and every patch the script applies is embedded (else it's missing in the recipe dir).
+        for p in build.split("$here/").skip(1) {
+            let name = p.split('"').next().unwrap();
+            if name.ends_with(".patch") {
+                assert!(FILES.iter().any(|(n, _, _)| *n == name), "{name}");
+            }
         }
     }
 
