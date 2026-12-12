@@ -2,10 +2,7 @@
 //! the `screen` CLI (client) and the phone's Shizuku helper (server). Authenticated + encrypted with
 //! the one-time session key from the phone's screen reply (protocol v8, sent over the bonded RFCOMM
 //! link): plain hello + server nonce, HKDF-SHA256 per-direction keys, AES-256-GCM records.
-//! Never log keys, nonces or record content.
-
-// Used by the Shizuku route of `screen` (screen_session.rs, not written yet).
-#![allow(dead_code)]
+//! Never log keys, nonces or record content. Client: `screen_session.rs`; server side only for tests.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -265,6 +262,11 @@ impl<W: AsyncWrite + Unpin> RecordWriter<W> {
         self.inner.flush().await.context("flushing a record")?;
         trace!(ty, len = body.len(), "record out");
         Ok(())
+    }
+
+    /// TCP half-close: the peer reads EOF after the last record.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.inner.shutdown().await.context("closing the connection")
     }
 }
 
