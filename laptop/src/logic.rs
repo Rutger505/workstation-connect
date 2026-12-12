@@ -65,6 +65,65 @@ impl OfflineTimer {
     }
 }
 
+/// While offline-triggered, re-check that the hotspot NM connection exists at most this often.
+pub const HOTSPOT_CONN_RECHECK: Duration = Duration::from_secs(30);
+
+/// Why the phone's hotspot can't be used on this machine: never ask the phone then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotspotBlock {
+    /// NM manages no Wi-Fi device (wired desktop, Wi-Fi left to iwd).
+    NoWifiDevice,
+    /// The `hotspot_connection` NM profile doesn't exist.
+    NoConnection,
+}
+
+/// Can the hotspot be used at all? Lives across offline spells, so changes log once.
+#[derive(Debug, Default)]
+pub struct HotspotGate {
+    wifi_device: Option<bool>,
+    /// Hotspot connection exists; None = unknown (not checked, or the check failed).
+    conn: Option<bool>,
+    checked_at: Option<Instant>,
+}
+
+impl HotspotGate {
+    /// Records Wi-Fi device presence; returns it when worth logging: a change, or absent at the
+    /// first observation (present at start is the normal case).
+    pub fn wifi_device(&mut self, present: bool) -> Option<bool> {
+        let prev = self.wifi_device.replace(present);
+        match prev {
+            None => (!present).then_some(false),
+            Some(p) => (p != present).then_some(present),
+        }
+    }
+
+    /// Check the hotspot connection now (rate-limited; also re-checks one that existed, it may
+    /// have been deleted).
+    pub fn needs_conn_check(&self, now: Instant) -> bool {
+        self.checked_at
+            .is_none_or(|t| now - t >= HOTSPOT_CONN_RECHECK)
+    }
+
+    /// `Some(exists)`, or None when the check failed (unknown: not a block). Returns the new
+    /// known state when it changed (log it then).
+    pub fn conn_checked(&mut self, exists: Option<bool>, now: Instant) -> Option<bool> {
+        self.checked_at = Some(now);
+        let exists = exists?;
+        (self.conn.replace(exists) != Some(exists)).then_some(exists)
+    }
+
+    /// The block for asking the phone right now; Wi-Fi device first (no connection check needed).
+    pub fn block(&self) -> Option<HotspotBlock> {
+        if self.wifi_device == Some(false) {
+            Some(HotspotBlock::NoWifiDevice)
+        } else if self.conn == Some(false) {
+            Some(HotspotBlock::NoConnection)
+        } else {
+            None
+        }
+    }
+}
+
 /// The Wi-Fi device's active connection (NM object path, "/" = none) moved away from one it had:
 /// the phone's KDE Connect LAN links to us are dead. Connecting from nothing isn't a change.
 pub fn wifi_left(prev: &str, new: &str) -> bool {
@@ -180,6 +239,60 @@ impl BtAdapterWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotspot_gate_wifi_device_logs_changes_only() {
+        let mut g = HotspotGate::default();
+        assert_eq!(g.wifi_device(true), None, "present at start: normal");
+        assert_eq!(g.block(), None);
+        assert_eq!(g.wifi_device(true), None);
+        assert_eq!(g.wifi_device(false), Some(false));
+        assert_eq!(g.block(), Some(HotspotBlock::NoWifiDevice));
+        assert_eq!(g.wifi_device(false), None);
+        assert_eq!(g.wifi_device(true), Some(true), "USB dongle plugged in");
+        assert_eq!(g.block(), None);
+        let mut g = HotspotGate::default();
+        assert_eq!(g.wifi_device(false), Some(false), "absent at start: log it");
+    }
+
+    #[test]
+    fn hotspot_gate_missing_connection() {
+        let t0 = Instant::now();
+        let mut g = HotspotGate::default();
+        g.wifi_device(true);
+        assert!(g.needs_conn_check(t0));
+        assert_eq!(g.conn_checked(Some(false), t0), Some(false));
+        assert_eq!(g.block(), Some(HotspotBlock::NoConnection));
+        // Rate-limited re-check, missing again: no new log.
+        assert!(!g.needs_conn_check(t0 + Duration::from_secs(29)));
+        assert!(g.needs_conn_check(t0 + HOTSPOT_CONN_RECHECK));
+        assert_eq!(g.conn_checked(Some(false), t0 + HOTSPOT_CONN_RECHECK), None);
+        // A failed check changes nothing.
+        assert_eq!(g.conn_checked(None, t0 + 2 * HOTSPOT_CONN_RECHECK), None);
+        assert_eq!(g.block(), Some(HotspotBlock::NoConnection));
+        // Created later: unblocked, logged once.
+        assert_eq!(
+            g.conn_checked(Some(true), t0 + 3 * HOTSPOT_CONN_RECHECK),
+            Some(true)
+        );
+        assert_eq!(g.block(), None);
+        assert_eq!(
+            g.conn_checked(Some(true), t0 + 4 * HOTSPOT_CONN_RECHECK),
+            None
+        );
+    }
+
+    #[test]
+    fn hotspot_gate_no_wifi_wins_and_unknown_is_not_a_block() {
+        let t0 = Instant::now();
+        let mut g = HotspotGate::default();
+        assert_eq!(g.block(), None, "nothing known yet");
+        g.conn_checked(None, t0);
+        assert_eq!(g.block(), None, "failed check");
+        g.conn_checked(Some(false), t0);
+        g.wifi_device(false);
+        assert_eq!(g.block(), Some(HotspotBlock::NoWifiDevice));
+    }
 
     #[test]
     fn bt_adapter_back_only_after_a_gap() {

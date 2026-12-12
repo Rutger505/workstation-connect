@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::kde::DeviceInfo;
-use crate::logic::{self, OfflineTimer};
+use crate::logic::{self, HotspotBlock, HotspotGate, OfflineTimer};
 use crate::logs::{Reason, Uploader};
 use crate::net::{self, Nm, Snapshot};
 use crate::phone::{Link, LinkEvent, Phone};
@@ -213,9 +213,8 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     for key in cfg.obsolete_keys() {
         warn!("config: `{key}` is obsolete (Bluetooth tethering is gone), ignored: remove it");
     }
-    if let Err(e) = net::ensure_hidden(&cfg.hotspot_connection).await {
-        warn!("hotspot connection: {e:#}");
-    }
+    let mut idle_mem = IdleMemory::default();
+    check_hotspot_conn(&cfg.hotspot_connection, &mut idle_mem).await;
     let addr = cfg
         .phone
         .parse()
@@ -311,7 +310,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     tokio::spawn(serve_socket(ctx.clone()));
 
     loop {
-        idle(&ctx).await;
+        idle(&ctx, &mut idle_mem).await;
         let epoch = ctx.epoch();
         let result = match activate(&ctx, epoch).await {
             Ok(()) => {
@@ -344,8 +343,55 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     }
 }
 
+/// Idle-loop state that outlives one `idle` call, so changes log once (not per offline spell).
+#[derive(Default)]
+struct IdleMemory {
+    gate: HotspotGate,
+    conn_check_err: Option<String>,
+    /// Last logged default-route interface NM doesn't manage.
+    uplink: Option<String>,
+}
+
+/// Re-checks that the hotspot NM connection exists; logs changes, marks it hidden when found.
+async fn check_hotspot_conn(hotspot: &str, mem: &mut IdleMemory) {
+    let now = Instant::now();
+    let exists = match net::connection_exists(hotspot).await {
+        Ok(x) => {
+            mem.conn_check_err = None;
+            Some(x)
+        }
+        Err(e) => {
+            let e = format!("{e:#}");
+            if mem.conn_check_err.as_ref() != Some(&e) {
+                warn!("hotspot connection check: {e}");
+                mem.conn_check_err = Some(e);
+            }
+            None
+        }
+    };
+    debug!(connection = hotspot, exists = ?exists, "hotspot connection checked");
+    match mem.gate.conn_checked(exists, now) {
+        Some(false) => warn!(
+            connection = hotspot,
+            "hotspot connection {hotspot:?} doesn't exist in NetworkManager: not asking the phone \
+             for its hotspot until it does (create it as in the README setup, or fix \
+             `hotspot_connection` in the config; re-checked when offline)"
+        ),
+        Some(true) => {
+            info!(
+                connection = hotspot,
+                "hotspot connection {hotspot:?} present"
+            );
+            if let Err(e) = net::ensure_hidden(hotspot).await {
+                warn!("hotspot connection: {e:#}");
+            }
+        }
+        None => {}
+    }
+}
+
 /// Returns when the phone should take over (or we're already on it, e.g. after a daemon restart).
-async fn idle(ctx: &Ctx) {
+async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
     let mut timer = OfflineTimer::default();
     let threshold = Duration::from_secs(ctx.cfg.offline_secs);
     let mut resumes = ctx.resumes.subscribe();
@@ -400,9 +446,32 @@ async fn idle(ctx: &Ctx) {
             info!("already on the phone: taking over");
             return;
         }
+        match mem.gate.wifi_device(snap.wifi_device) {
+            Some(true) => info!("Wi-Fi device managed by NetworkManager: hotspot usable"),
+            Some(false) => info!(
+                "no Wi-Fi device managed by NetworkManager: the phone's hotspot can't be joined, \
+                 never asking for it"
+            ),
+            None => {}
+        }
+        if snap.unmanaged_uplink != mem.uplink {
+            match &snap.unmanaged_uplink {
+                Some(iface) => info!(
+                    "internet via {iface} (default route, not managed by NetworkManager): \
+                     counting as online"
+                ),
+                None => info!(
+                    "default route via {} gone",
+                    mem.uplink.as_deref().unwrap_or("?")
+                ),
+            }
+            mem.uplink = snap.unmanaged_uplink.clone();
+        }
+        let online = snap.has_internet();
         let mut now = Instant::now();
-        timer.update(snap.online, snap.connecting, now, threshold);
-        if timer.needs_scan(now) {
+        timer.update(online, snap.connecting, now, threshold);
+        // Without a Wi-Fi device there's nothing to scan: the timer falls back to the threshold.
+        if snap.wifi_device && timer.needs_scan(now) {
             ctx.set(|s| s.mode = Mode::Offline);
             let scan_start = Instant::now();
             let known = match net::known_wifi_visible(&exclude, &ctx.cfg.ignore_ssids).await {
@@ -433,23 +502,21 @@ async fn idle(ctx: &Ctx) {
             now = Instant::now();
             timer.scanned(known, now);
         }
-        let trigger = timer.update(snap.online, snap.connecting, now, threshold);
+        let trigger = timer.update(online, snap.connecting, now, threshold);
         let offline = timer.offline_for(now).map(|d| d.as_secs());
         ctx.set(|s| {
-            s.mode = if snap.online {
-                Mode::Idle
-            } else {
-                Mode::Offline
-            };
+            s.mode = if online { Mode::Idle } else { Mode::Offline };
             s.offline_secs = offline;
-            if snap.online {
+            if online {
                 s.error = None;
             }
         });
         if trigger != was_trigger {
             debug!(
                 trigger,
-                online = snap.online,
+                online,
+                nm_online = snap.online,
+                uplink = ?snap.unmanaged_uplink,
                 connecting = snap.connecting,
                 offline_secs = ?offline,
                 threshold_secs = threshold.as_secs(),
@@ -459,6 +526,25 @@ async fn idle(ctx: &Ctx) {
             was_trigger = trigger;
         }
         if !trigger {
+            continue;
+        }
+        if snap.wifi_device && mem.gate.needs_conn_check(now) {
+            check_hotspot_conn(&ctx.cfg.hotspot_connection, mem).await;
+        }
+        if let Some(block) = mem.gate.block() {
+            let msg = match block {
+                HotspotBlock::NoWifiDevice => {
+                    "offline, but no Wi-Fi device: hotspot unusable".into()
+                }
+                HotspotBlock::NoConnection => format!(
+                    "offline, but hotspot connection {:?} missing (README setup)",
+                    ctx.cfg.hotspot_connection
+                ),
+            };
+            if ctx.status.borrow().error.as_deref() != Some(msg.as_str()) {
+                debug!(?block, "offline: not asking the phone");
+            }
+            ctx.set(|s| s.error = Some(msg));
             continue;
         }
         let link = ctx.phone.link();
@@ -1132,9 +1218,22 @@ async fn reconnect_watch(ctx: Arc<Ctx>, reconnected: Arc<tokio::sync::Notify>) {
 /// The phone's KDE Connect keeps a dead TCP link "connected" for ~15 min after the laptop leaves
 /// its network; tell it over Bluetooth whenever the Wi-Fi connection goes away.
 async fn wifi_guard(ctx: Arc<Ctx>) {
+    // No Wi-Fi device logged (info once); re-checked every round, e.g. a USB dongle later.
+    let mut no_device = false;
     loop {
         let res: Result<()> = async {
-            let changes = ctx.nm.wifi_connections().await?;
+            let Some(changes) = ctx.nm.wifi_connections().await? else {
+                if no_device {
+                    debug!("wifi watch: still no Wi-Fi device");
+                } else {
+                    info!("wifi watch: no Wi-Fi device, re-checking every 30 s");
+                    no_device = true;
+                }
+                return Ok(());
+            };
+            if std::mem::take(&mut no_device) {
+                info!("wifi watch: Wi-Fi device appeared");
+            }
             pin_mut!(changes);
             let Some(mut prev) = changes.next().await else {
                 bail!("no Wi-Fi state");
