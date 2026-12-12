@@ -166,7 +166,8 @@ journalctl --user -fu workstation-connect
   "on-click": "workstation-connect menu"
 }
 ```
-Phone battery/signal come from the Bluetooth link when in reach, else from KDE Connect.
+Phone battery/signal come from the Bluetooth link when in reach, else from KDE Connect. Battery icon = Omarchy's waybar
+battery icons (charging set only when KDE Connect reports charging; the Bluetooth frame has no flag).
 CSS classes: `idle`, `nophone`, `offline`, `activating` (also during a selftest), `tethered`, `paused`, `down`
 (extra flag classes below, e.g. `tailscale-paused`: see How it works).
 Outdated install (GitHub main has newer `laptop/` commits): daemon checks every 5 min, on every
