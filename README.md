@@ -96,7 +96,8 @@ connection per scrcpy socket (index 0 video, 1 audio, 2 control, opened in that 
   connects `localabstract:scrcpy_<scid>` (scid from START; retry 100 ms, ≤ 10 s), then OK, or ERR +
   close; then DATA both ways, TCP close = EOF. The laptop opens stream i+1 only after stream i's OK.
 - Control, laptop → phone: PUSH (→ OK/ERR), START (→ OK/ERR), STOP; phone → laptop: OUT, EXIT (session
-  ends). EOF on control = STOP.
+  ends). EOF on control = STOP. STOP/EOF only acts on the control connection that sent START: the
+  laptop closes the losers of its parallel connect right after their handshake (no-op for the phone).
 - Test vector (both sides assert it): key `00 01 … 1f`, session `01020304`, control, client nonce
   `a0 a1 … af`, server nonce `b0 b1 … bf`:
   - hello `5753435301010203040000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf`
@@ -285,6 +286,20 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   (`~/.local/state/workstation-connect/screen.json`) → phone's Tailscale IP (from the daemon) + last
   port (no shared LAN; port only known after one working connection, e.g. on the same Wi-Fi). mDNS =
   `adb mdns services` (adb's own backend, no avahi). Each address gets a 2 s TCP probe before `adb connect`. First time: `adb pair <ip:port> <code>`.
+  None of that works (or no adb installed): **Shizuku route**, needs only the app (v8+) with Shizuku
+  running and the daemon's link. `screen` asks the daemon for a session (`screen_session`), connects
+  to the phone's helper (all addrs + Tailscale IP in parallel, first handshake wins; streams then use
+  that address), and runs `scrcpy --serial workstation-connect --tunnel-host 127.0.0.1 --tunnel-port
+  P --force-adb-forward --stay-awake` with `ADB` = an `adb` symlink to this binary (fake adb,
+  `adb_shim.rs`; also `workstation-connect adb-shim …`, hidden) and `WSC_SCREEN_SOCK` = a unix socket
+  of the `screen` process, both in a private dir `$XDG_RUNTIME_DIR/workstation-connect-screen-<pid>-<n>`
+  (removed when scrcpy closes). The shim answers `start-server`, `devices -l`, `forward` (no-op: P
+  is `screen`'s own listener) locally, sends push (server jar only) + `shell … app_process …
+  com.genymobile.scrcpy.Server` as PUSH/START over the control connection (server output → its
+  stdout, exit code from EXIT), anything else exit 1 + warn. Each socket scrcpy opens on P = one
+  stream connection, in order. The key stays in the `screen` process (never in the shim, never
+  logged). Both routes fail: one notification with both reasons (app too old, Shizuku off,
+  unreachable / phone not found). Never `--turn-screen-off` (Rutger wants the screen on).
 - Actions (`menu`, `clip`, `send`, `browse`, `screen`) log to the journal (`workstation-connect-cli`)
   as well as a terminal. Failure: error line, desktop notification (notify-send) with the reason,
   log upload `action-fail` via the daemon.
@@ -310,6 +325,8 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
 ```
 cd laptop && cargo test && cargo build --release
 ```
+Real scrcpy (installed) against the fake phone, checks its adb usage still matches the shim:
+`WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test real_scrcpy -- --ignored`.
 Phone: see `WSCONNECT.md` in the app repo.
 
 ## Phase 0 spike
