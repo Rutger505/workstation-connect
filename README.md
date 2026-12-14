@@ -348,7 +348,9 @@ paging every 30 s even while the phone is linked over BT; on the MT7921 that ste
 from the link (trackpad p90 ~0.5 s late). The patch skips discovery while any BT peer is linked
 (fine for one phone; a second BT peer isn't found meanwhile). More patches: `mousepad-eis-modifiers.patch`
 (Shift/AltGr for phone typing), `clipboard-image-data.patch` (phone clipboard images land as image/png data
-instead of a /tmp file URL, so cliphist keeps them; temp files deleted). `build` compiles the pinned
+instead of a /tmp file URL, so cliphist keeps them; temp files deleted), `device-link-teardown.patch` (crash on
+suspend, issue #9: a BT link freed on its worker thread stayed in the device's link list until a queued signal,
+so a send in between used freed memory; now dropped under a lock from the link's destructor). `build` compiles the pinned
 kdeconnect-kde release (`pin`) + patches into `~/.local/share/workstation-connect/kdeconnect` (no pacman
 package, so Arch upgrades can't replace it; issue #3), writes the user unit
 `app-org.kde.kdeconnect.daemon@workstationconnect.service` + D-Bus activation file, removes Arch's
