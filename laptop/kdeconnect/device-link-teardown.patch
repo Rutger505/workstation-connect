@@ -1,0 +1,232 @@
+diff --git a/core/backends/bluetooth/bluetoothdevicelink.cpp b/core/backends/bluetooth/bluetoothdevicelink.cpp
+index 162f056..d6f0c61 100644
+--- a/core/backends/bluetooth/bluetoothdevicelink.cpp
++++ b/core/backends/bluetooth/bluetoothdevicelink.cpp
+@@ -33,6 +33,12 @@ BluetoothDeviceLink::BluetoothDeviceLink(const DeviceInfo &deviceInfo,
+     connect(socket.data(), &MultiplexChannel::aboutToClose, this, &QObject::deleteLater);
+ }
+ 
++BluetoothDeviceLink::~BluetoothDeviceLink()
++{
++    // Blocks until Device::sendPacket on the main thread is done with this link, then drops it there.
++    Q_EMIT aboutToBeDestroyed(this);
++}
++
+ QString BluetoothDeviceLink::address() const
+ {
+     return mConnection->address().toString();
+diff --git a/core/backends/bluetooth/bluetoothdevicelink.h b/core/backends/bluetooth/bluetoothdevicelink.h
+index 7b2a2c5..0fe1693 100644
+--- a/core/backends/bluetooth/bluetoothdevicelink.h
++++ b/core/backends/bluetooth/bluetoothdevicelink.h
+@@ -28,6 +28,8 @@ public:
+                         ConnectionMultiplexer *connection,
+                         QSharedPointer<MultiplexChannel> socket);
+ 
++    ~BluetoothDeviceLink() override;
++
+     bool sendPacket(NetworkPacket &np) override;
+ 
+     DeviceInfo deviceInfo() const override
+diff --git a/core/backends/devicelink.h b/core/backends/devicelink.h
+index 87a6163..5f38e2f 100644
+--- a/core/backends/devicelink.h
++++ b/core/backends/devicelink.h
+@@ -53,6 +53,10 @@ private:
+ 
+ Q_SIGNALS:
+     void receivedPacket(const NetworkPacket &np);
++    // workstation-connect: emitted (directly, on the link's thread) at the start of a link's destructor, while the
++    // object is still whole. Links living on another thread than their Device must emit it:
++    // QObject::destroyed reaches the Device queued, after the link is already freed.
++    void aboutToBeDestroyed(DeviceLink *link);
+ };
+ 
+ #endif
+diff --git a/core/device.cpp b/core/device.cpp
+index e502be9..794b97a 100644
+--- a/core/device.cpp
++++ b/core/device.cpp
+@@ -6,7 +6,10 @@
+ 
+ #include "device.h"
+ 
++#include <QMutexLocker>
++#include <QRecursiveMutex>
+ #include <QSet>
++#include <QThread>
+ #include <QSslCertificate>
+ #include <QSslKey>
+ #include <QVector>
+@@ -39,14 +42,17 @@ public:
+ 
+     ~DevicePrivate()
+     {
+-        qDeleteAll(m_deviceLinks);
+-        m_deviceLinks.clear();
++        // Take the list first: deleting a link calls back into Device::detachLink.
++        const QVector<DeviceLink *> links = std::exchange(m_deviceLinks, {});
++        qDeleteAll(links);
+     }
+ 
+     DeviceInfo m_deviceInfo;
+     PairingHandler *m_pairingHandler;
+     PairState m_lastNotifiedPairState;
+ 
++    // workstation-connect: guards m_deviceLinks, Bluetooth links are destroyed on their provider's worker thread.
++    mutable QRecursiveMutex m_linksLock;
+     QVector<DeviceLink *> m_deviceLinks;
+     QHash<QString, KdeConnectPlugin *> m_plugins;
+ 
+@@ -111,12 +117,14 @@ DeviceType Device::type() const
+ 
+ bool Device::isReachable() const
+ {
++    QMutexLocker locker(&d->m_linksLock);
+     return !d->m_deviceLinks.isEmpty();
+ }
+ 
+ QStringList Device::reachableAddresses() const
+ {
+     QList<QString> addresses;
++    QMutexLocker locker(&d->m_linksLock);
+     for (const DeviceLink *deviceLink : std::as_const(d->m_deviceLinks)) {
+         addresses.append(deviceLink->address());
+     }
+@@ -126,6 +134,7 @@ QStringList Device::reachableAddresses() const
+ QStringList Device::activeProviderNames() const
+ {
+     QList<QString> providers;
++    QMutexLocker locker(&d->m_linksLock);
+     for (const DeviceLink *deviceLink : std::as_const(d->m_deviceLinks)) {
+         providers.append(deviceLink->providerName());
+     }
+@@ -285,22 +294,32 @@ void Device::pairingHandler_unpaired()
+ 
+ void Device::addLink(DeviceLink *link)
+ {
+-    if (d->m_deviceLinks.contains(link)) {
+-        return;
+-    }
++    int linkCount;
++    {
++        QMutexLocker locker(&d->m_linksLock);
++        if (d->m_deviceLinks.contains(link)) {
++            return;
++        }
+ 
+-    d->m_deviceLinks.append(link);
++        d->m_deviceLinks.append(link);
+ 
+-    std::sort(d->m_deviceLinks.begin(), d->m_deviceLinks.end(), [](DeviceLink *a, DeviceLink *b) {
+-        return a->priority() > b->priority();
+-    });
++        std::sort(d->m_deviceLinks.begin(), d->m_deviceLinks.end(), [](DeviceLink *a, DeviceLink *b) {
++            return a->priority() > b->priority();
++        });
++        linkCount = d->m_deviceLinks.size();
++    }
++    qCDebug(KDECONNECT_CORE) << "Link added to" << id() << "via" << link->providerName() << "links:" << linkCount;
+ 
++    // Direct: runs on the link's thread inside its destructor, before it is freed.
++    connect(link, &DeviceLink::aboutToBeDestroyed, this, [this](DeviceLink *dl) {
++        detachLink(dl);
++    }, Qt::DirectConnection);
+     connect(link, &QObject::destroyed, this, &Device::linkDestroyed);
+     connect(link, &DeviceLink::receivedPacket, this, &Device::privateReceivedPacket);
+ 
+     bool hasChanges = updateDeviceInfo(link->deviceInfo());
+ 
+-    if (d->m_deviceLinks.size() == 1) {
++    if (linkCount == 1) {
+         Q_EMIT reachableChanged(true);
+         hasChanges = true;
+     }
+@@ -353,11 +372,48 @@ void Device::linkDestroyed(QObject *o)
+ 
+ void Device::removeLink(DeviceLink *link)
+ {
+-    d->m_deviceLinks.removeAll(link);
++    {
++        QMutexLocker locker(&d->m_linksLock);
++        if (d->m_deviceLinks.removeAll(link) == 0) {
++            return; // already detached (aboutToBeDestroyed)
++        }
++    }
++    linkRemoved();
++}
++
++// Called on the link's thread from its destructor (DeviceLink::aboutToBeDestroyed): drop it now so
++// sendPacket can't reach it after it is freed. The lock waits for a sendPacket using it to finish.
++void Device::detachLink(DeviceLink *link)
++{
++    // The queued destroyed signal would arrive after a new link may reuse this address.
++    disconnect(link, &QObject::destroyed, this, &Device::linkDestroyed);
++    {
++        QMutexLocker locker(&d->m_linksLock);
++        if (d->m_deviceLinks.removeAll(link) == 0) {
++            return;
++        }
++    }
++    const bool sameThread = QThread::currentThread() == thread();
++    qCDebug(KDECONNECT_CORE) << "Link detached from" << id() << "before destruction, via" << link->providerName()
++                             << (sameThread ? "on device thread" : "from another thread");
++    if (sameThread) {
++        linkRemoved();
++    } else {
++        QMetaObject::invokeMethod(this, &Device::linkRemoved, Qt::QueuedConnection);
++    }
++}
+ 
+-    // qCDebug(KDECONNECT_CORE) << "RemoveLink" << m_deviceLinks.size() << "links remaining";
++// Device thread only (reloads plugins, emits signals).
++void Device::linkRemoved()
++{
++    bool empty;
++    {
++        QMutexLocker locker(&d->m_linksLock);
++        empty = d->m_deviceLinks.isEmpty();
++    }
++    qCDebug(KDECONNECT_CORE) << "Link removed from" << id() << (empty ? "no links left: unreachable" : "other links remain");
+ 
+-    if (d->m_deviceLinks.isEmpty()) {
++    if (empty) {
+         reloadPlugins();
+         Q_EMIT reachableChanged(false);
+     }
+@@ -375,7 +431,13 @@ bool Device::sendPacket(NetworkPacket &np)
+     }
+ 
+     // Maybe we could block here any packet that is not an identity or a pairing packet to prevent sending non encrypted data
+-    for (DeviceLink *dl : std::as_const(d->m_deviceLinks)) {
++    // Held across the send: a link destroyed meanwhile (other thread) waits in detachLink until we're done.
++    QMutexLocker locker(&d->m_linksLock);
++    const QVector<DeviceLink *> links = d->m_deviceLinks;
++    for (DeviceLink *dl : links) {
++        if (!d->m_deviceLinks.contains(dl)) {
++            continue; // removed during this loop
++        }
+         if (dl->sendPacket(np))
+             return true;
+     }
+@@ -433,6 +495,7 @@ bool Device::isPairRequestedByPeer() const
+ 
+ QHostAddress Device::getLocalIpAddress() const
+ {
++    QMutexLocker locker(&d->m_linksLock);
+     for (DeviceLink *dl : std::as_const(d->m_deviceLinks)) {
+         LanDeviceLink *ldl = dynamic_cast<LanDeviceLink *>(dl);
+         if (ldl) {
+diff --git a/core/device.h b/core/device.h
+index ea293ce..cab1dfe 100644
+--- a/core/device.h
++++ b/core/device.h
+@@ -139,6 +139,8 @@ Q_SIGNALS:
+ 
+ private:
+     void init();
++    void detachLink(DeviceLink *link);
++    void linkRemoved();
+     void notifyPairStateChanged();
+     class DevicePrivate;
+     DevicePrivate *d;
