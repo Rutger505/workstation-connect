@@ -1,30 +1,89 @@
-# workstation-connect
+# workstation-connect: agent notes
 
-Phone ↔ laptop link: Pixel 9 ↔ Arch/Hyprland laptop. Auto hotspot when the laptop is offline, KDE Connect (notifications, clipboard, files, trackpad) under Rutger's own UI.
-README = how it works, **link protocol** (single source, the app repo points here), setup, waybar, log upload, selftest, socket, CLI.
-Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGENTS.md).
+Phone ↔ laptop link: Pixel 9 ↔ Arch/Hyprland laptop. Auto hotspot when the laptop is offline, KDE Connect (notifications, clipboard, files, trackpad) under Rutger's own UI. One Rust binary in `laptop/`; `spike/` = phase 0 experiments, unmaintained.
+README = spec: behaviour, **link protocol** (single source, the app repo points here), screen session wire format, socket, setup, waybar, CLI. This file = where and how to change things.
+Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGENTS.md + WORKSTATION-CONNECT.md).
+
+## Commands
+
+```bash
+cd laptop
+cargo clippy -q --all-targets --message-format=short --color=never   # must be clean
+cargo test -q                          # inline #[cfg(test)] modules, no phone/NM/BT needed
+cargo test -q logic::                  # one module or name substring
+cargo build -q --release --message-format=short --color=never
+WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test -q real_scrcpy -- --ignored   # real scrcpy vs fake phone
+bash -n kdeconnect/build               # after editing the kdeconnect build script
+```
+
+- `cargo fmt` is fine (code is rustfmt-formatted, a few hunks of drift in `screen*.rs`/`update.rs`): keep unrelated reformatting out of commits.
+- On the zeroclaw VM, cargo runs go through `buildq run -- <cmd>`.
+
+## Map (`laptop/src/`)
+
+- `main.rs`: clap `Command` → module; `adb` argv0 / hidden `adb-shim` dispatched before clap. `build.rs`: `WSCONNECT_COMMIT`, version `v<n>` = first-parent commits touching `laptop/` since `VERSION_BASE`.
+- `daemon.rs`: `Ctx` (watch channels `status`/`paused`/`hold`/`resumes`, `epoch`, uploader, pokes), `Status`/`Mode`, main loop `idle` → `activate` → `on_phone` → cooldown; watcher tasks spawned in `run`; ctl socket `serve_socket`/`client` (text `status|watch|check|pause|resume|toggle`, JSON `CtlReq`), selftest steps run here.
+- `logic.rs`: pure decisions (`OfflineTimer`, `HotspotGate`, `KdeWatchdog`, `BtAdapterWatch`, timing consts), unit-tested.
+- `phone.rs` `Phone`: RFCOMM link actor (`Link`, `LinkEvent`, `send`, `ping`, `screen_session`); `sdp.rs` own SDP lookup; `btsock.rs` `settled`.
+- `proto.rs`: `Cmd`, `Decoder`, `Frame`, `PhoneState`, `ScreenReply`, `*_VERSION` gates. Twin: app `workstation-connect/java/com/rutger/workstationconnect/Proto.kt`.
+- `net.rs` `Nm`: NetworkManager over zbus (`Snapshot`), actions via nmcli (`up`, `down`, `ensure_hidden`, `known_wifi_in_range`).
+- `kde.rs` `Kde`: kdeconnectd D-Bus calls, `UNIT`, `pause_sync` + `PROVIDER_LOCK`, `systemctl`. `kdebuild.rs`: our kdeconnect build, recipe `laptop/kdeconnect/*` embedded via `FILES`, auto-rebuild unit `BUILD_UNIT`.
+- `tailscale.rs`: Tailscale IP checks, managed custom-device entry (`merge`, `load_managed`/`save_managed`).
+- `ctl.rs`: socket client `request`, `waybar` + pure `format_waybar` (shared by waybar and the Omarchy bar). `actions.rs`: `Action`, `menu`, `run` (clip/send/browse/screen), `setup`, `report` (failure → notification + upload). `clip.rs`: clipboard type → `Kind` (what the phone can receive).
+- Screen: `screen.rs` `run` (adb candidates: device → mDNS → remembered → Tailscale, else Shizuku route), `screen_session.rs` (`request` via daemon, `Relay`, fake-phone e2e tests), `screenwire.rs` (wire crypto; twin app `scrcpy/ScreenWire.kt`), `adb_shim.rs` (fake adb, pure `answer`).
+- `update.rs`: check (`ls-remote`, compare API), `watch`, `run` (clone + `cargo install --path`, transient unit `UNIT`); `update/push.rs` ntfy stream.
+- `logs.rs` `Uploader`/`Reason`/`upload` (journal → S3 bucket) + `sigv4.rs`; `selftest.rs` `run`/`Step`/`render`; `logging.rs` `init`/`Kind`; `config.rs` `Config` (`config.toml`, `deny_unknown_fields`).
+- TRANSITIONAL: `bin/wsconnect.rs`, `migrate.rs`, `update::called_by_updater`.
+- `laptop/dist/`: unit + example config; `laptop/kdeconnect/`: pin, deps, patches, `build`, `kdeconnectd.service`.
+
+## Data flow
+
+- Offline: `Nm::snapshot` → `idle` (`OfflineTimer`, `HotspotGate`) → `activate` (`Cmd::On`, `net::up` hotspot) → `on_phone` (watch link, try known Wi-Fi) → error: `Cmd::Off` + 60 s cooldown.
+- Pause/sleep/selftest bump `epoch`; flows call `check(ctx, epoch)` between steps → `Aborted` (logged, not a failure).
+- Phone frames: `Phone` actor → `watch<Link>` → `ctx.set(status)`; every state lands in the one `Status` → socket → `waybar`/`menu`/`status`/selftest.
+- KDE Connect: `kde_watch`/`kde_watchdog`/`bt_adapter_watch` probe and restart kdeconnectd; `tailscale_watch` exchanges IPs (`Cmd::TailscaleAddr` ↔ `PhoneState.tailscale`) into `customDevices`; `wifi_guard` → `Cmd::NetChanged`.
+- Screen (Shizuku): CLI → ctl `screen_session` → `Cmd::ScreenSession` → `ScreenReply` (key) → `Relay` ↔ phone helper; scrcpy talks to `adb_shim` over `$WSC_SCREEN_SOCK`.
+- Update: push (ntfy) / reconnect / poll → `update::watch` → `systemd-run` `workstation-connect update` → daemon restart.
+
+## Recipes
+
+- **Protocol change**: README section + `proto.rs` + app `Proto.kt` together; new `*_VERSION` const, send only to phones reporting it (old apps keep working); typed frames = first byte bit 128. Parse first (+ `proto.rs` tests), then surface it (status/waybar/menu/selftest) in a separate commit.
+- **New status field shown to Rutger**: `Status` (+ `TailscaleStatus` etc.) in daemon.rs → set via `ctx.set` → `format_waybar` (+ test in ctl.rs) → menu line in actions.rs → selftest step → README status/waybar. Bar change: also dev-env's Omarchy `BarWidget.qml` (Rocky's skill).
+- **kdeconnectd behaviour (patch)**: `laptop/kdeconnect/<name>.patch` → `patches=(…)` in `kdeconnect/build` + `FILES` in kdebuild.rs (array length) → README + Pitfall here. `embeds_whole_recipe` test checks both lists. Pin bump: `KDECONNECT_VERSION` + `KDECONNECT_SHA256` in `pin`. Ships with auto-update, daemon rebuilds.
+- **New D-Bus call to kdeconnectd**: method on `Kde` (has `CALL` timeout); on timeout `kde_poke` so the watchdog probes early. API from kdeconnect-kde `core/*.h`, `plugins/*plugin.h` (Q_SCRIPTABLE/Q_PROPERTY).
+- **Daemon decision/timing**: logic in `logic.rs` (pure, unit test) → wiring in a daemon.rs watcher/flow → `ctx.set` for anything visible. New flow with side effects: `check(ctx, epoch)` between steps.
+- **Menu action / CLI subcommand**: `Command` variant + `name()` + `run` arm in main.rs (actions also in the `action` logging match) → `Action` (+ `label`, `failed`, `MENU`) + `actions::run` arm → README CLI.
+- **Config key**: field + doc comment in `Config` with serde default (`deny_unknown_fields`: removed keys stay as obsolete `IgnoredAny` + `obsolete_keys`) → `dist/config.example.toml` → README.
+- **Log upload trigger**: `Reason` variant + `ALL` (length) + `as_str` → `uploader.trigger(..)`.
+- **Update path** (`update.rs`, `push.rs`, `build.rs`): keep old installs able to update to the new one; tests with fake `ls-remote`/compare output.
 
 ## Rules
 
 - **Git**: no PRs, never commit on `main` itself: branch in a worktree `../workstation-connect-<name>`, commit there, then in the main checkout `git pull --ff-only && git merge --no-ff <branch> && git push` (PR only for big renames). Public repo, MIT.
-- `laptop/`: Rust `workstation-connect` (daemon, waybar, menu, clip/send/browse/screen, setup, update, selftest). bluer 0.17 + zbus 5 + nmcli + ureq. `spike/`: phase 0 experiments.
-- Check: `cd laptop && cargo test && cargo clippy` (clean), `cargo build --release`.
-- **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys).
-- **Protocol** change: README section + `proto.rs` + app's `Proto.kt` together; bump `VERSION` in `Proto.kt` (phone reports it). Cmds 2/4 and flag 2 retired: never reuse.
-- `build.rs` embeds the git commit; the update check only counts `laptop/` changes. Triggered by pushes (GitHub webhook → ntfy topic, `update/push.rs`), 30 min poll = fallback only.
-- KDE Connect via D-Bus in `laptop/src/kde.rs`; API = kdeconnect-kde `core/*.h`, `plugins/*plugin.h` (Q_SCRIPTABLE/Q_PROPERTY).
-- Rename `wsconnect` → `workstation-connect` is TRANSITIONAL (shim `src/bin/wsconnect.rs`, `src/migrate.rs`): remove once the laptop runs `workstation-connect.service` (README CLI section).
+- Every merge touching `laptop/` is a release: laptops auto-update within minutes (webhook → ntfy, `update/push.rs`; 30 min poll = fallback only). Merge only checked builds; a broken daemon start or `update` breaks the update path.
+- **Check**: clippy `--all-targets` clean + `cargo test` (Commands).
+- **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys, screen session key).
+- **Protocol**: README + `proto.rs` + `Proto.kt` together, `screenwire.rs` ↔ `ScreenWire.kt` likewise (README test vector asserted on both sides); bump `VERSION` in `Proto.kt` (phone reports it). Cmds 2/4 and flag 2 retired: never reuse.
+- Rename `wsconnect` → `workstation-connect` is TRANSITIONAL (`bin/wsconnect.rs`, `migrate.rs`): don't extend, remove once the laptop runs `workstation-connect.service` (README CLI). Nothing Rutger sees says `wsconnect`.
 - Laptop install for real: dev-env optional group `workstation-connect` (`install/optional/workstation-connect.sh`). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
+- **Docs**: behaviour change → README. Moving/renaming a module, file or key type → update the Map/Recipes here in the same change.
+- Text (UI, docs, commits) English.
 
 ## Design decisions (Rutger)
 
 - Own UI on everything; KDE Connect (headless kdeconnectd / the fork) only as engine. Reused as is: scrcpy (phone screen), Firefox Sync (tabs).
-- Trigger: no known Wi-Fi in range OR Wi-Fi without internet (captive portal). Off on known Wi-Fi with internet, suspend, pause.
+- Trigger: no known Wi-Fi in range OR Wi-Fi without internet (captive portal). Off on known Wi-Fi with internet, suspend, pause. Never asks for the hotspot without a Wi-Fi device / hotspot connection (wired desktop).
 - Must work without a shared LAN (eduroam client isolation, train without Wi-Fi). Bluetooth = control channel only, never data.
-- **Hotspot only** (2026-11-23): BT PAN on the laptop's MT7921 unusable (phone-gateway RTT 2-60 s, Wi-Fi off 2-6 s, kernel NETDEV WATCHDOG tx timeouts on the PAN iface). Want BT tethering back: git history (c150355 era) + newer kernel/firmware or a USB BT dongle.
-- Switch networks exactly once, never flap: each saved Wi-Fi one try per session, `ignore_ssids` for train Wi-Fi. Open connections (Discord, websockets) drop + reconnect: accepted.
+- **Hotspot only** (2026-11-23): BT PAN on the laptop's MT7921 unusable (phone-gateway RTT 2-60 s, Wi-Fi off 2-6 s, NETDEV WATCHDOG tx timeouts). Want BT tethering back: git history (c150355 era) + newer kernel/firmware or a USB BT dongle.
+- Switch networks exactly once, never flap: each saved Wi-Fi one try per session, `ignore_ssids` for train Wi-Fi. Open connections drop + reconnect: accepted.
 - Typing via phone: trackpad keyboard button (phone IME → kdeconnectd mousepad, injected via luminous like the pointer).
-- Out of scope: answering calls, ring phone/laptop, own laptop notification popups.
+- Bar: no colours/class styling, no signal icon. Out of scope: answering calls, ring phone/laptop, own laptop notification popups.
+
+## Testing
+
+- Unit tests per module; pure logic in `logic.rs`, `format_waybar`, `adb_shim::answer`, parsers. Screen route e2e: `screen_session.rs` tests against `fake_phone` (TCP); `real_scrcpy` (ignored) with installed scrcpy: bump its fake adb command list on every scrcpy upgrade.
+- Hardware (laptop BT, hotspot flow, trackpad, typing): Rutger. Logs land in the bucket (`logs.rs`); `workstation-connect selftest` = his report.
+- Status: protocol v6/v7/v8 (+ Shizuku `screen` route) untested on hardware. Phone typing works (2026-12-07). v5 RFCOMM link untested since `btsock::settled` (e166f98). Auto hotspot flow untested since BT tethering was dropped. Laptop: Acer A715-42G, MT7921; also Rutger's desktop (Omarchy, Realtek USB BT).
 
 ## Pitfalls
 
@@ -33,22 +92,17 @@ Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGEN
 - bluer 0.17 `connect` resolves while still paging (first send `ENOTCONN` <1 ms): keep `btsock::settled` after every bluer connect.
 - Every bluetoothd D-Bus call needs a timeout (`phone.rs` `CALL`): after S4 resume bluetoothd can stop answering; bluer then waits 120 s, zbus forever.
 - bluetoothd 5.87 segfaulted (SEGV_ACCERR) repeatedly while the daemon ran (2026-11-15); trigger unknown, not reported upstream.
-- Never hold a tokio `watch` `borrow()` guard across `send`/`send_replace` on the same channel: deadlock (00509d3).
+- Never hold a tokio `watch` `borrow()` guard across `send`/`send_replace` on the same channel or an await: deadlock (00509d3). Copy the value first.
 - Never `cargo install --git` with a kept `--target-dir`: git sources aren't content-fingerprinted, it reinstalls the old build. `update` clones + `cargo install --path`.
-- kdeconnectd can hang for days with its name on the bus (every call times out, pairing silently fails): every kdeconnectd call needs a timeout (`kde.rs` `CALL`); watchdog in `daemon.rs` restarts its unit. kdeconnectd never re-finds a Bluetooth adapter that was gone (suspend unloads btusb): `bt_adapter_watch` restarts it when the adapter is back. Its own logs: QT_LOGGING_RULES drop-in from `setup`, never `kdeconnect.plugin.*` (content).
-- No shared LAN (eduroam): KDE Connect only finds the phone via custom devices = Tailscale IPs (protocol v6, `tailscale.rs`). kdeconnectd's `customDevices` is a real D-Bus property but Qt never emits PropertiesChanged: read it uncached.
+- kdeconnectd can hang for days with its name on the bus (every call times out, pairing silently fails): every call needs a timeout (`kde.rs` `CALL`); `kde_watchdog` restarts its unit. It never re-finds a Bluetooth adapter that was gone (suspend unloads btusb): `bt_adapter_watch` restarts it. Its logs: QT_LOGGING_RULES drop-in from `setup`, never `kdeconnect.plugin.*` (content).
+- No shared LAN (eduroam): KDE Connect only finds the phone via custom devices = Tailscale IPs (v6, `tailscale.rs`); non-tailnet phone addresses are ignored. `customDevices` is a real D-Bus property but Qt never emits PropertiesChanged: read it uncached.
 - `NetChanged` (cmd 3) exists because a dead TCP KDE Connect link stays "connected" ~15 min after the laptop leaves a Wi-Fi.
 - udev renames `bnep0` (e.g. `enp5s0f3u4`): never match a PAN iface by name.
 - Captive-portal Wi-Fi is downed first, else it keeps the default route.
 - Hotspot connection is set `802-11-wireless.hidden yes` by the daemon: NM probes the SSID instead of waiting for a scan.
-- Trackpad on Hyprland: xdph has no RemoteDesktop portal → luminous for RemoteDesktop only, whitelist only `org.kde.kdeconnect.daemon` (never `remote_permission_check = false`); kdeconnectd must run in `app-org.kde.kdeconnect.daemon@workstationconnect.service` (instance alnum only: xdg-desktop-portal regex `@[[:alnum:]]*`, a `-` folds into the id → empty id; own build's unit + D-Bus activation, `laptop/kdeconnect/build`; `PartOf=workstation-connect.service`, so its restart takes kdeconnectd along), never bare/exec-once, else empty app ID and a hanging session. The portal also drops that id unless `org.kde.kdeconnect.daemon.desktop` is in its own XDG_DATA_DIRS: build links it into ~/.local/share/applications (empty id = luminous asks every session, AlwaysAllow greyed out). Setup in README.
-- Phone typing: kdeconnectd sends text as keysyms; over EIS (luminous ≥0.1.15) it maps them to keycodes itself and upstream drops the modifier (`@` typed `2`): `laptop/kdeconnect/mousepad-eis-modifiers.patch` holds Shift/AltGr. Chars not on the active layout (é on plain `us`, emoji) are dropped; no fix laptop-side.
+- Trackpad on Hyprland: xdph has no RemoteDesktop portal → luminous for RemoteDesktop only, whitelist only `org.kde.kdeconnect.daemon` (never `remote_permission_check = false`); kdeconnectd must run in `app-org.kde.kdeconnect.daemon@workstationconnect.service` (`kde::UNIT`; instance alnum only: xdg-desktop-portal regex `@[[:alnum:]]*`, a `-` folds into the id → empty id; own build's unit + D-Bus activation, `laptop/kdeconnect/build`; `PartOf=workstation-connect.service`), never bare/exec-once, else empty app ID and a hanging session. The portal also drops that id unless `org.kde.kdeconnect.daemon.desktop` is in its XDG_DATA_DIRS: build links it into ~/.local/share/applications (empty id = luminous asks every session, AlwaysAllow greyed out).
+- Phone typing: kdeconnectd sends text as keysyms; over EIS (luminous ≥0.1.15) upstream drops the modifier (`@` typed `2`): `mousepad-eis-modifiers.patch` holds Shift/AltGr. Chars not on the active layout (é on plain `us`, emoji) are dropped; no fix laptop-side.
 - Bluetooth `DeviceLink`s live on the BT provider's worker thread, `Device` on main: upstream removes a link via queued `destroyed` → sends in between hit freed memory (suspend segfault, #9). `device-link-teardown.patch`: link emits `aboutToBeDestroyed` (direct) from its destructor, `Device` drops it under `m_linksLock`. New link types on other threads must emit it too.
-- Phone clipboard images: upstream kdeconnectd sets only a file:// URL (cliphist skips it): `clipboard-image-data.patch` sets image/png data; echo guard = `m_currentContent` holds the image decoded from the offered PNG (QImage compare also checks format).
-
-- Shizuku `screen` route: scrcpy opens its tunnel sockets while `adb shell` (START) is still starting: stream connections can reach the phone before START (its ≤10 s socket retry covers it). Bump the `real_scrcpy` test (fake adb's command list) on every scrcpy upgrade.
-
-## Hardware status
-
-- Laptop: Acer A715-42G, MT7921 (Wi-Fi + BT). Also tested on Rutger's desktop (Omarchy, Realtek USB BT).
-- Protocol v6 (Tailscale exchange), v7 (Tailscale paused flag), v8 (screen session + Shizuku `screen` route, laptop side only; real scrcpy 5.0.1 vs fake phone passes, `real_scrcpy` test): untested on hardware. Phone typing (trackpad keyboard button, Shift patch): works on the laptop (2026-12-07). v5 RFCOMM link: untested since the `btsock::settled` fix (e166f98). Auto hotspot flow untested since BT tethering was dropped.
+- Phone clipboard images: upstream sets only a file:// URL (cliphist skips it): `clipboard-image-data.patch` sets image/png data; echo guard = `m_currentContent` holds the image decoded from the offered PNG (QImage compare also checks format). Laptop → phone: kdeconnectd's `sendClipboard` silently drops types the phone doesn't take: `clip.rs` decides.
+- Shizuku `screen` route: scrcpy opens its tunnel sockets while `adb shell` (START) is still starting: stream connections can reach the phone before START (its ≤10 s socket retry covers it). The session key never leaves the `screen` process (not logged, not to the shim).
+- Auto-update and kdeconnect rebuild run in transient `systemd-run --user` units: the update restarts the daemon unit, which would kill a child.
