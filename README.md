@@ -336,7 +336,7 @@ cd laptop && cargo test && cargo build --release
 ```
 Real scrcpy (installed) against the fake phone, checks its adb usage still matches the shim:
 `WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test real_scrcpy -- --ignored`.
-Phone: see `WSCONNECT.md` in the app repo.
+Phone: see `WORKSTATION-CONNECT.md` in the app repo.
 
 ## Phase 0 spike
 
