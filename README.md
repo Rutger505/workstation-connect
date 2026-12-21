@@ -18,6 +18,8 @@ Phone ↔ laptop link for a Pixel 9 and an Arch/Hyprland laptop.
    manage (e.g. wired via systemd-networkd). Never asks without an NM-managed Wi-Fi device (wired
    desktop; a USB dongle plugged in later counts) or while `hotspot_connection` doesn't exist in NM
    (warned once, re-checked every 30 s while offline).
+   No NetworkManager at all since the daemon started: auto hotspot off, not an error (looked for every
+   10 s); one that goes away later is an error.
 2. Daemon sends "on" over Bluetooth; the phone starts its Wi-Fi hotspot. The daemon waits (≤10 s) for the
    phone's hotspot flag and joins `hotspot_connection` (rescans + retries, ~45 s total). No hotspot:
    phone off, 60 s cooldown, try again. Bluetooth tethering is gone (BT PAN on the MT7921 had 2-60 s
