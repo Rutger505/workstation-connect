@@ -306,7 +306,7 @@ pub fn tail_lines(lines: &[String], n: usize) -> String {
         .join(" | ")
 }
 
-fn state_path() -> PathBuf {
+pub fn state_path() -> PathBuf {
     crate::config::state_dir().join("screen.json")
 }
 

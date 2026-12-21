@@ -21,6 +21,7 @@ mod sdp;
 mod selftest;
 mod sigv4;
 mod tailscale;
+mod unpair;
 mod update;
 
 use anyhow::Result;
@@ -80,6 +81,13 @@ enum Command {
         #[arg(long)]
         no_send: bool,
     },
+    /// Forget the phone: KDE Connect pairing, its Tailscale custom device, the remembered screen
+    /// address and the Bluetooth bond. config.toml stays as it is.
+    Unpair {
+        /// Keep the Bluetooth bond (the daemon keeps its link to this phone).
+        #[arg(long)]
+        keep_bluetooth: bool,
+    },
     /// Our patched kdeconnect build (pinned release + Bluetooth patch, own user unit).
     Kdeconnect {
         #[command(subcommand)]
@@ -120,6 +128,7 @@ impl Command {
             Command::AdbShim { .. } => "adb-shim",
             Command::Setup => "setup",
             Command::Selftest { .. } => "selftest",
+            Command::Unpair { .. } => "unpair",
             Command::Kdeconnect { .. } => "kdeconnect",
             Command::LogsKey { .. } => "logs-key",
             Command::Update { .. } => "update",
@@ -211,10 +220,16 @@ async fn run() -> Result<()> {
     }
     let action = matches!(
         cmd,
-        Command::Menu | Command::Clip | Command::Send { .. } | Command::Browse | Command::Screen
+        Command::Menu
+            | Command::Clip
+            | Command::Send { .. }
+            | Command::Browse
+            | Command::Screen
+            | Command::Unpair { .. }
     );
     if action {
         // Started from waybar/binds/menus: stderr goes nowhere, so also log to the journal.
+        // Unpair too: what it removed belongs in the uploaded logs.
         let level = match config::Config::load() {
             Ok(c) => c.log_level,
             Err(_) => None, // the action itself logs config problems
@@ -234,6 +249,7 @@ async fn run() -> Result<()> {
         Command::Screen => actions::run(actions::Action::Screen, vec![]).await,
         Command::AdbShim { .. } => unreachable!("dispatched in main"),
         Command::Setup => actions::setup().await,
+        Command::Unpair { keep_bluetooth } => unpair::run(keep_bluetooth).await,
         Command::Update { pause } => update::run(pause).await,
         Command::Selftest {
             no_hotspot,

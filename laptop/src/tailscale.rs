@@ -152,6 +152,26 @@ pub fn save_managed(ip: Ipv4Addr) -> Result<()> {
     std::fs::write(&path, format!("{ip}\n")).with_context(|| path.display().to_string())
 }
 
+/// Deletes the managed-entry file; false when there was none.
+pub fn forget_managed() -> Result<bool> {
+    let path = managed_path();
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| path.display().to_string()),
+    }
+}
+
+/// `current` without the managed entry; order kept.
+pub fn without(current: &[String], managed: Ipv4Addr) -> Vec<String> {
+    let managed = managed.to_string();
+    current
+        .iter()
+        .filter(|e| e.trim() != managed)
+        .cloned()
+        .collect()
+}
+
 /// `current` with `new` in it and the previously managed entry gone (if it differs); order kept.
 pub fn merge(current: &[String], managed: Option<Ipv4Addr>, new: Ipv4Addr) -> Vec<String> {
     let old = managed.filter(|m| *m != new).map(|m| m.to_string());
@@ -209,6 +229,22 @@ mod tests {
             merge(&l(&["host.lan"]), Some(ip("100.64.1.2")), ip("100.64.9.9")),
             l(&["host.lan", "100.64.9.9"])
         );
+    }
+
+    #[test]
+    fn removes_managed_custom_device() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ip = Ipv4Addr::new(100, 64, 1, 2);
+        assert_eq!(
+            without(&l(&["192.168.1.5", " 100.64.1.2", "host.lan"]), ip),
+            l(&["192.168.1.5", "host.lan"])
+        );
+        // Removed by hand meanwhile, or only a similar address: unchanged.
+        assert_eq!(
+            without(&l(&["host.lan", "100.64.1.20"]), ip),
+            l(&["host.lan", "100.64.1.20"])
+        );
+        assert_eq!(without(&[], ip), Vec::<String>::new());
     }
 
     #[test]

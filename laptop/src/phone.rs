@@ -672,7 +672,7 @@ async fn write(wr: &mut OwnedWriteHalf, cmd: Cmd) -> Result<()> {
 }
 
 /// One bluetoothd call, bounded by CALL.
-async fn call<T, E: Into<anyhow::Error>>(
+pub(crate) async fn call<T, E: Into<anyhow::Error>>(
     what: &str,
     f: impl Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
