@@ -353,6 +353,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
 #[derive(Default)]
 struct IdleMemory {
     gate: HotspotGate,
+    nm: logic::NmPresence,
     conn_check_err: Option<String>,
     /// Last logged default-route interface NM doesn't manage.
     uplink: Option<String>,
@@ -440,9 +441,34 @@ async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
             timer.reset(); // pre-suspend scan says nothing about where we woke up
             was_trigger = false;
         }
+        if mem.nm.skip(Instant::now()) {
+            continue;
+        }
         let snap = match ctx.nm.snapshot().await {
-            Ok(s) => s,
+            Ok(s) => {
+                if mem.nm.present() {
+                    info!("NetworkManager appeared: auto hotspot logic on");
+                }
+                s
+            }
             Err(e) => {
+                if net::nm_missing(&e)
+                    && let Some(first) = mem.nm.missing(Instant::now())
+                {
+                    if first {
+                        info!(
+                            recheck_s = logic::NM_RECHECK.as_secs(),
+                            "NetworkManager not running: auto hotspot unavailable ({e:#})"
+                        );
+                    }
+                    ctx.set(|s| {
+                        s.mode = Mode::Idle;
+                        s.offline_secs = None;
+                        s.error = None;
+                    });
+                    timer.reset();
+                    continue;
+                }
                 ctx.error_once(format!("NetworkManager: {e:#}"));
                 continue;
             }
@@ -1262,8 +1288,11 @@ async fn wifi_guard(ctx: Arc<Ctx>) {
             bail!("Wi-Fi watch ended")
         }
         .await;
-        if let Err(e) = res {
-            warn!("wifi watch: {e:#}");
+        match res {
+            Ok(()) => {}
+            // `idle` reports it.
+            Err(e) if net::nm_missing(&e) => debug!("wifi watch: {e:#}"),
+            Err(e) => warn!("wifi watch: {e:#}"),
         }
         sleep(Duration::from_secs(30)).await;
     }

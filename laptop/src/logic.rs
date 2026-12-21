@@ -124,6 +124,38 @@ impl HotspotGate {
     }
 }
 
+/// Look for a missing NetworkManager this often.
+pub const NM_RECHECK: Duration = Duration::from_secs(10);
+
+/// NetworkManager missing since the daemon started is a normal setup (wired desktop on
+/// systemd-networkd); one that was there and went away is an error.
+#[derive(Debug, Default)]
+pub struct NmPresence {
+    seen: bool,
+    missing_at: Option<Instant>,
+}
+
+impl NmPresence {
+    /// True while the last look found none and the next one isn't due.
+    pub fn skip(&self, now: Instant) -> bool {
+        self.missing_at.is_some_and(|t| now - t < NM_RECHECK)
+    }
+
+    /// NetworkManager answered. True when it was missing before (log it then).
+    pub fn present(&mut self) -> bool {
+        self.seen = true;
+        self.missing_at.take().is_some()
+    }
+
+    /// Not on the bus. None: it was there before, an error. `Some(first)`: never seen.
+    pub fn missing(&mut self, now: Instant) -> Option<bool> {
+        if self.seen {
+            return None;
+        }
+        Some(self.missing_at.replace(now).is_none())
+    }
+}
+
 /// The Wi-Fi device's active connection (NM object path, "/" = none) moved away from one it had:
 /// the phone's KDE Connect LAN links to us are dead. Connecting from nothing isn't a change.
 pub fn wifi_left(prev: &str, new: &str) -> bool {
@@ -239,6 +271,29 @@ impl BtAdapterWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nm_never_seen_is_not_an_error() {
+        let t0 = Instant::now();
+        let mut nm = NmPresence::default();
+        assert!(!nm.skip(t0));
+        assert_eq!(nm.missing(t0), Some(true));
+        assert!(nm.skip(t0 + NM_RECHECK / 2));
+        assert!(!nm.skip(t0 + NM_RECHECK));
+        assert_eq!(nm.missing(t0 + NM_RECHECK), Some(false));
+        assert!(nm.present());
+        assert!(!nm.present());
+        assert!(!nm.skip(t0 + NM_RECHECK));
+    }
+
+    #[test]
+    fn nm_gone_after_being_seen_is_an_error() {
+        let t0 = Instant::now();
+        let mut nm = NmPresence::default();
+        assert!(!nm.present());
+        assert_eq!(nm.missing(t0), None);
+        assert!(!nm.skip(t0));
+    }
 
     #[test]
     fn hotspot_gate_wifi_device_logs_changes_only() {

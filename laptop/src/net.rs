@@ -97,6 +97,23 @@ impl Snapshot {
     }
 }
 
+/// Nobody owns NetworkManager's bus name and D-Bus can't start it: not installed, or not running.
+pub fn nm_missing(e: &anyhow::Error) -> bool {
+    use zbus::fdo::Error as Fdo;
+    e.chain()
+        .any(|cause| match cause.downcast_ref::<zbus::Error>() {
+            Some(zbus::Error::FDO(e)) => {
+                matches!(**e, Fdo::ServiceUnknown(_) | Fdo::NameHasNoOwner(_))
+            }
+            Some(zbus::Error::MethodError(name, ..)) => matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            ),
+            _ => false,
+        })
+}
+
 pub struct Nm {
     bus: zbus::Connection,
     /// Device object path → NM device type (fixed per path): device list polled every second.
@@ -611,6 +628,18 @@ fn split_terse(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_nm_recognised() {
+        use zbus::fdo::Error as Fdo;
+        let err = |e: Fdo| anyhow::Error::from(zbus::Error::FDO(Box::new(e)));
+        assert!(nm_missing(&err(Fdo::ServiceUnknown("x".into()))));
+        assert!(nm_missing(
+            &err(Fdo::NameHasNoOwner("x".into())).context("snapshot")
+        ));
+        assert!(!nm_missing(&err(Fdo::AccessDenied("x".into()))));
+        assert!(!nm_missing(&anyhow::anyhow!("ServiceUnknown")));
+    }
 
     #[test]
     fn splits_escaped_fields() {
