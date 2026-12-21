@@ -37,7 +37,9 @@ isn't running) goes into kdeconnectd's `customDevices` (D-Bus property), merged:
 by hand stay, the daemon's own entry (`~/.local/state/workstation-connect/kdeconnect-custom-device`)
 is replaced when the phone's IP changes. Then `forceOnNetworkChange`; again after every laptop
 network change and kdeconnectd restart, and every 60 s while the phone's KDE Connect device has no
-LAN link (phone switched networks). Re-checked every 5 min. Paused: left alone. Status `tailscale`:
+LAN link (phone switched networks). Re-checked every 5 min. Paused, or no phone paired in KDE
+Connect (`kdeconnect_device`, else the first paired phone; checked every 15 s while there is none, so
+`unpair` sticks): left alone, the phone's own custom device entry is enough to pair over Tailscale. Status `tailscale`:
 `laptop`, `phone`, `phone_paused`. Phone's Tailscale app paused (v7 flag 32, Extreme Battery Saver; only
 known while the Bluetooth link is up): `phone_paused` true, the kept phone address (still in the custom
 devices) is dead; waybar text gets `󰀦`, class adds `tailscale-paused`, tooltip + menu info line say
@@ -160,6 +162,9 @@ workstation-connect setup   # once, after pairing in the app: laptop notificatio
                             # kdeconnectd logging drop-in (restarts kdeconnectd when it changed)
 systemctl --user enable --now workstation-connect
 journalctl --user -fu workstation-connect
+
+# another phone: `workstation-connect unpair` (KDE Connect, Bluetooth bond, the daemon's state), set
+# `phone` (and `kdeconnect_device`, if set) in config.toml, restart the daemon, then pair as above
 ```
 
 **Waybar**
@@ -278,7 +283,17 @@ errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) a
 `latest` short commit, `error`; null before the first check or with an unknown build commit),
 `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
 
-CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | setup | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
+CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | setup | unpair [--keep-bluetooth] | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
+- `unpair`: forgets the phone on the laptop, each step best-effort, summary per step (`OK`/`SKIP`/`FAIL`),
+  exit code 1 on any failure: KDE Connect `unpair` on the phone's device (`kdeconnect_device`, else the
+  first paired phone; kdeconnectd sends `pair: false`, so a reachable phone's app drops the pairing too,
+  otherwise remove the laptop in the app), the phone's Tailscale IP the daemon put in kdeconnectd's
+  custom devices (+ `~/.local/state/workstation-connect/kdeconnect-custom-device`), the remembered
+  `screen` address (`screen.json`; adb's own pairing stays), and the Bluetooth bond (link keys) of
+  `phone`, unless `--keep-bluetooth`. config.toml isn't touched: it prints what to change for another
+  phone. The running daemon manages the phone's custom device only while KDE Connect has a paired phone
+  (checked every 15 s while there is none), so it doesn't re-add it; without the bond its link shows
+  `not-paired` and never starts a Bluetooth pairing itself. Logs to the journal like the actions.
 - `pause`: auto hotspot off and KDE Connect fully off (all link providers); `resume` restores them.
   The disabled list lives in `~/.local/state/workstation-connect/kde-paused-providers` (kdeconnectd
   keeps them off across reboots, so the list must survive them too); no list on resume → `lan` +

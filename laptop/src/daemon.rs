@@ -1298,6 +1298,9 @@ struct Ts {
     verified_at: Option<Instant>,
     nudged_at: Option<Instant>,
     nudging: bool,
+    /// KDE Connect has the phone paired (None: not checked yet). Unpaired: custom devices left
+    /// alone, so `workstation-connect unpair` sticks while the phone still reports its address.
+    kde_paired: Option<bool>,
     /// forceOnNetworkChange on the next round (network changed, custom devices set).
     force: bool,
     kde: Option<crate::kde::Kde>,
@@ -1518,6 +1521,22 @@ async fn ts_kde(ctx: &Ctx, ts: &mut Ts) -> Result<()> {
         .verified_at
         .is_none_or(|t| t.elapsed() >= TS_VERIFY_EVERY)
     {
+        let paired = kde
+            .paired_phone(ctx.cfg.kdeconnect_device.as_deref())
+            .await?
+            .is_some();
+        if ts.kde_paired != Some(paired) {
+            if paired {
+                info!(phone = %ip, "tailscale: phone paired in KDE Connect: managing its custom device");
+            } else {
+                info!(phone = %ip, "tailscale: no paired phone in KDE Connect: leaving custom devices alone");
+            }
+            ts.kde_paired = Some(paired);
+        }
+        if !paired {
+            // Checked again next tick (not after TS_VERIFY_EVERY): a new pairing gets its entry soon.
+            return Ok(());
+        }
         let current = kde.custom_devices().await?;
         let merged = crate::tailscale::merge(&current, ts.managed, ip);
         if merged != current {
@@ -1531,7 +1550,8 @@ async fn ts_kde(ctx: &Ctx, ts: &mut Ts) -> Result<()> {
         } else {
             debug!(phone = %ip, "tailscale: phone already in kdeconnectd's custom devices");
         }
-        if ts.managed != Some(ip) {
+        // Also when only the list changed: `unpair` deleted the file, the phone paired again.
+        if ts.managed != Some(ip) || merged != current {
             crate::tailscale::save_managed(ip).context("remembering the managed custom device")?;
             debug!(phone = %ip, "tailscale: managed custom device saved");
             ts.managed = Some(ip);

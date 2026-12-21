@@ -241,27 +241,9 @@ impl Kde {
 
     /// The phone: `want` (device id or name) if set, else the first paired smartphone/tablet.
     pub async fn find_phone(&self, want: Option<&str>) -> Result<String> {
-        let ids = self.paired().await?;
-        for id in &ids {
-            let dev = self.device(id, None, "org.kde.kdeconnect.device").await?;
-            let name: String = dev.get_property("name").await.unwrap_or_else(|e| {
-                debug!("kde connect: {id}: name unreadable: {e}");
-                String::new()
-            });
-            let kind: String = dev.get_property("type").await.unwrap_or_else(|e| {
-                debug!("kde connect: {id}: type unreadable: {e}");
-                String::new()
-            });
-            let hit = match want {
-                Some(w) => w == id || w == name,
-                None => kind == "smartphone" || kind == "phone" || kind == "tablet",
-            };
-            trace!(%id, %name, %kind, hit, "kde connect: paired device");
-            if hit {
-                return Ok(id.clone());
-            }
+        if let Some(id) = self.paired_phone(want).await? {
+            return Ok(id);
         }
-        debug!(paired = ids.len(), want = ?want, "kde connect: no matching device");
         match want {
             Some(w) => bail!("no paired KDE Connect device '{w}'"),
             None => {
@@ -279,6 +261,32 @@ impl Kde {
                 bail!("no paired phone in KDE Connect: pair it from the phone app first; {seen}")
             }
         }
+    }
+
+    /// Like [`Self::find_phone`], but None instead of an error when no such device is paired.
+    pub async fn paired_phone(&self, want: Option<&str>) -> Result<Option<String>> {
+        let ids = self.paired().await?;
+        for id in &ids {
+            let dev = self.device(id, None, "org.kde.kdeconnect.device").await?;
+            let name: String = dev.get_property("name").await.unwrap_or_else(|e| {
+                debug!("kde connect: {id}: name unreadable: {e}");
+                String::new()
+            });
+            let kind: String = dev.get_property("type").await.unwrap_or_else(|e| {
+                debug!("kde connect: {id}: type unreadable: {e}");
+                String::new()
+            });
+            let hit = match want {
+                Some(w) => w == id || w == name,
+                None => kind == "smartphone" || kind == "phone" || kind == "tablet",
+            };
+            trace!(%id, %name, %kind, hit, "kde connect: paired device");
+            if hit {
+                return Ok(Some(id.clone()));
+            }
+        }
+        debug!(paired = ids.len(), want = ?want, "kde connect: no matching device");
+        Ok(None)
     }
 
     pub async fn phone(&self, id: &str) -> Result<Phone> {
@@ -462,6 +470,24 @@ impl Kde {
             .await?;
         info!(device = id, plugin, on, "kde connect: plugin set");
         Ok(())
+    }
+
+    /// kdeconnectd sends `pair: false` to the phone (only while it's reachable, so its app drops
+    /// the pairing too) and forgets the device's certificate.
+    pub async fn unpair(&self, id: &str) -> Result<()> {
+        let dev = self.device(id, None, "org.kde.kdeconnect.device").await?;
+        dev.call::<_, _, ()>("unpair", &())
+            .await
+            .context("kdeconnectd unpair")?;
+        info!(device = id, "kde connect: unpaired");
+        Ok(())
+    }
+
+    pub async fn reachable(&self, id: &str) -> Result<bool> {
+        let dev = self.device(id, None, "org.kde.kdeconnect.device").await?;
+        dev.get_property("isReachable")
+            .await
+            .context("kdeconnectd isReachable")
     }
 
     /// Link providers as (id, enabled), e.g. ("bluetooth", true).
