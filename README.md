@@ -249,7 +249,7 @@ key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; li
 **kdeconnectd watchdog**: kdeconnectd can hang with its name still on D-Bus (main thread stuck,
 every call times out, pairing silently fails). Every kdeconnectd call has a 30 s timeout. The daemon
 probes it every 2 min (`selfId`, 5 s timeout; sooner, ≥30 s apart, when a KDE Connect call timed
-out), also while paused. Not on the bus = fine (D-Bus activation starts it). 2 hung probes in a row:
+out), also while paused. Not on the bus = fine (D-Bus activation starts it, or the graphical session). 2 hung probes in a row:
 logs its threads' kernel wait channels, `systemctl --user restart app-org.kde.kdeconnect.daemon@workstationconnect.service`,
 log upload; at most one restart per 10 min (skip logged once). Running outside that unit: no
 restart, error in the status. Answers and not paused: also checks some link provider besides
@@ -388,7 +388,9 @@ package, so Arch upgrades can't replace it; issue #3), writes the user unit
 `app-org.kde.kdeconnect.daemon@workstationconnect.service` + D-Bus activation file, removes Arch's
 `kdeconnect`. That unit is `PartOf=workstation-connect.service`: `systemctl --user restart workstation-connect`
 (also auto-update, crash restart) restarts kdeconnectd too, a stop stops it; D-Bus activation starts it again
-when the daemon calls it. The recipe (pin, patch, deps, build, unit template) is embedded in `workstation-connect` and
+when the daemon calls it. It only runs within a graphical session (`Requisite=graphical-session.target`:
+a GUI app, it aborts without a display); on a text console the daemon doesn't call it and logs one
+`waiting: no graphical session`, then picks it up within 15 s of the session coming up. The recipe (pin, patch, deps, build, unit template) is embedded in `workstation-connect` and
 run from `~/.cache/workstation-connect/kdeconnect/recipe`, so a pin bump arrives with the auto-update.
 - `workstation-connect kdeconnect build`: foreground, prompts for sudo (missing deps, removing Arch's
   package). Current → exits right away, `FORCE=1` rebuilds. `kdeconnect check`: exit 0 current, 1 needs
