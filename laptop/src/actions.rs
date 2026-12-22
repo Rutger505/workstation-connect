@@ -358,7 +358,7 @@ fn expand_home(p: &str) -> std::path::PathBuf {
     }
 }
 
-/// Launcher menu (walker/fuzzel/wofi/rofi in dmenu mode, or config `menu`), then the picked
+/// Launcher menu (workstation-menu/walker/fuzzel/wofi/rofi in dmenu mode, or config `menu`), then the picked
 /// action. Failures of either are reported.
 pub async fn menu() -> Result<()> {
     match pick().await {
@@ -581,7 +581,8 @@ pub fn which(bin: &str) -> bool {
 }
 
 fn detect_menu() -> Result<Vec<String>> {
-    let known: [&[&str]; 4] = [
+    let known: [&[&str]; 5] = [
+        &["workstation-menu", "--prompt", "Phone"],
         &["walker", "--dmenu"],
         &["fuzzel", "--dmenu"],
         &["wofi", "--dmenu"],
@@ -591,7 +592,7 @@ fn detect_menu() -> Result<Vec<String>> {
         .iter()
         .find(|c| which(c[0]))
         .map(|c| c.iter().map(|s| s.to_string()).collect())
-        .context("no menu program (walker/fuzzel/wofi/rofi); set `menu` in config.toml")
+        .context("no menu program (workstation-menu/walker/fuzzel/wofi/rofi); set `menu` in config.toml")
 }
 
 async fn pick_files() -> Result<Vec<std::path::PathBuf>> {
