@@ -553,6 +553,7 @@ fn typed_frame(f: Frame, screen: &PendingScreen) {
     match f {
         Frame::State(_) => unreachable!("state frames are handled by the caller"),
         Frame::UnknownTyped(t) => debug!(t, "phone link: unknown typed frame (newer app), ignored"),
+        Frame::BtReleaseReply(r) => debug!(req = r.req, outcome = ?r.outcome, "bluetooth release: reply nobody waits for, dropped"),
         Frame::ScreenReply(r) => {
             match &r.outcome {
                 ScreenOutcome::Ok(o) => info!(
