@@ -207,7 +207,7 @@ first state X ms after RFCOMM connect`. Status says connected only after the
 first state frame. Idle link: ping every 60 s (15 s to answer); after resume a ping with 5 s to
 answer, else reconnect (every 1 s for 20 s, then 2/5/10/30/60 s backoff).
 
-**Log upload** (private S3 bucket `wsconnect-logs` on `https://cdn.rutgerpronk.com`, SeaweedFS,
+**Log upload** (private S3 bucket `workstation-connect-logs` on `https://cdn.rutgerpronk.com`, SeaweedFS,
 path-style, SigV4, region us-east-1): `workstation-connect logs-key <access> <secret>` writes the write-only
 key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; lines
 `WORKSTATION_CONNECT_LOGS_ACCESS_KEY=…`, `WORKSTATION_CONNECT_LOGS_SECRET_KEY=…`; the old
