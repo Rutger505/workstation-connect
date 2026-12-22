@@ -168,7 +168,7 @@ fn mode_of(v: &Value) -> Option<Mode> {
     serde_json::from_value(v.get("mode")?.clone()).ok()
 }
 
-/// Omarchy's waybar battery icons (config/waybar/config.jsonc, `battery.format-icons`).
+/// Nerd Font battery icons, one per 10 %.
 const BATTERY: [&str; 10] = ["󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"];
 const BATTERY_CHARGING: [&str; 10] = ["󰢜", "󰂆", "󰂇", "󰂈", "󰢝", "󰂉", "󰢞", "󰂊", "󰂋", "󰂅"];
 

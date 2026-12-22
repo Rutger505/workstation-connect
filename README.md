@@ -163,8 +163,8 @@ echo '{"remote": ["org.kde.kdeconnect.daemon"]}' > ~/.config/xdg-desktop-portal-
 # also when D-Bus activates it: `kdeconnect build` writes the unit + D-Bus activation file and links
 # org.kde.kdeconnect.daemon.desktop into ~/.local/share/applications (the portal needs it to keep the app ID)
 
-# KDE Connect over Tailscale: Tailscale up on both; ufw (Omarchy: default deny incoming) must let
-# KDE Connect in on tailscale0 (dev-env's workstation-connect install does this when ufw is there):
+# KDE Connect over Tailscale: Tailscale up on both; ufw (default deny incoming) must let KDE Connect
+# in on tailscale0 (workstation's optional group workstation-connect does this):
 sudo ufw allow in on tailscale0 to any port 1714:1764 proto tcp
 sudo ufw allow in on tailscale0 to any port 1714:1764 proto udp
 
@@ -185,7 +185,7 @@ journalctl --user -fu workstation-connect
   "on-click": "workstation-connect menu"
 }
 ```
-Phone battery comes from the Bluetooth link when in reach, else from KDE Connect (no signal icon: Rutger dropped it). Battery icon = Omarchy's waybar
+Phone battery comes from the Bluetooth link when in reach, else from KDE Connect (no signal icon: Rutger dropped it). Battery icon = Nerd Font
 battery icons (charging set only when KDE Connect reports charging; the Bluetooth frame has no flag).
 CSS classes: `idle`, `nophone`, `offline`, `activating` (also during a selftest), `tethered`, `paused`, `down`
 (extra flag classes below, e.g. `tailscale-paused`: see How it works).
@@ -203,7 +203,7 @@ becomes `["<class>", "outdated"]`.
   `journalctl --user -u workstation-connect-update`.
 - `auto_update = false`: only the marker; menu gets **Update workstation-connect**.
 After an update the running `workstation-connect waybar` re-execs the new binary (same pid + stdout) once the
-daemon restart ends its watch: new bar output without restarting waybar or the Omarchy shell.
+daemon restart ends its watch: new bar output without restarting the bar.
 kdeconnectd hung (watchdog, below): text gets `󰄢`, class adds `kde-hung`, tooltip + menu info line
 say so.
 Phone not paired over classic Bluetooth (or bond lost): text gets `󰀦`, class `not-paired`; pair it
@@ -275,9 +275,9 @@ timings (exit code 1 on any FAIL):
   trackpad portal config, KDE Connect ping to the phone. D-Bus errors verbatim.
 - e. KDE Connect over Tailscale: laptop has a `tailscale0` IPv4, phone reported its Tailscale IP
   (v6 app) and its Tailscale app isn't paused (v7), it's in kdeconnectd's custom devices.
-- Then: report + logs uploaded (reason `selftest`), report handed to Rocky with
-  `someclaw-thread send new -` (dev-env); prints the thread URL. Fails: says so, report stays in
-  the bucket.
+- Then: report + logs uploaded (reason `selftest`), report handed to Rocky in a new T3 Code thread
+  (workstation's `t3-thread start --title "workstation-connect selftest" workstation-connect -`); prints
+  the thread link (`t3-thread show --json`), else its id. Fails: says so, report stays in the bucket.
 
 Daemon socket `$XDG_RUNTIME_DIR/workstation-connect.sock`, one request line, one JSON answer line:
 `status | pause | resume | toggle`, `check` (update check now, answers with the status once it's
