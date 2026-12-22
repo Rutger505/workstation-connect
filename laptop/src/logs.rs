@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument, debug, info, info_span, trace, warn};
 
 const ENDPOINT_HOST: &str = "cdn.rutgerpronk.com";
-const BUCKET: &str = "wsconnect-logs";
+const BUCKET: &str = "workstation-connect-logs";
 const REGION: &str = "us-east-1";
 /// Body cap: the newest lines win.
 const MAX_BODY: usize = 1_000_000;

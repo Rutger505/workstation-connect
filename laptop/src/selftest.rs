@@ -637,7 +637,7 @@ pub async fn run(no_hotspot: bool, no_send: bool) -> Result<()> {
 
     let key = match upload(&report).await {
         Ok(Some(k)) => {
-            println!("uploaded: s3://wsconnect-logs/{k}");
+            println!("uploaded: s3://workstation-connect-logs/{k}");
             Some(k)
         }
         Ok(None) => {
@@ -657,7 +657,7 @@ pub async fn run(no_hotspot: bool, no_send: bool) -> Result<()> {
         println!("--no-send: not handed to Rocky");
     } else {
         let where_ = key.as_deref().map_or("logs not uploaded".to_string(), |k| {
-            format!("logs: s3://wsconnect-logs/{k}")
+            format!("logs: s3://workstation-connect-logs/{k}")
         });
         let text = format!(
             "workstation-connect selftest from {host}: please analyse and fix failures ({where_})\n\n{report}"
@@ -678,7 +678,7 @@ pub async fn run(no_hotspot: bool, no_send: bool) -> Result<()> {
                 println!("not handed to Rocky: {e:#}");
                 match &key {
                     Some(k) => {
-                        println!("the report is still in the bucket: s3://wsconnect-logs/{k}")
+                        println!("the report is still in the bucket: s3://workstation-connect-logs/{k}")
                     }
                     None => println!("the report above was not uploaded either"),
                 }
