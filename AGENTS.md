@@ -21,7 +21,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 
 ## Map (`laptop/src/`)
 
-- `main.rs`: clap `Command` → module; `adb` argv0 / hidden `adb-shim` dispatched before clap. `build.rs`: `WSCONNECT_COMMIT`, version `v<n>` = first-parent commits touching `laptop/` since `VERSION_BASE`.
+- `main.rs`: clap `Command` → module; `adb` argv0 / hidden `adb-shim` dispatched before clap. `build.rs`: `WORKSTATION_CONNECT_COMMIT`, version `v<n>` = first-parent commits touching `laptop/` since `VERSION_BASE`.
 - `daemon.rs`: `Ctx` (watch channels `status`/`paused`/`hold`/`resumes`, `epoch`, uploader, pokes), `Status`/`Mode`, main loop `idle` → `activate` → `on_phone` → cooldown; watcher tasks spawned in `run`; ctl socket `serve_socket`/`client` (text `status|watch|check|pause|resume|toggle`, JSON `CtlReq`), selftest steps run here.
 - `logic.rs`: pure decisions (`OfflineTimer`, `HotspotGate`, `KdeWatchdog`, `BtAdapterWatch`, timing consts), unit-tested.
 - `phone.rs` `Phone`: RFCOMM link actor (`Link`, `LinkEvent`, `send`, `ping`, `screen_session`); `sdp.rs` own SDP lookup; `btsock.rs` `settled`.
@@ -34,7 +34,8 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - `unpair.rs` `run`: `unpair` subcommand, best-effort steps (KDE Connect, Tailscale custom device, `screen.json`, Bluetooth bond) + summary.
 - `update.rs`: check (`ls-remote`, compare API), `watch`, `run` (clone + `cargo install --path`, transient unit `UNIT`); `update/push.rs` ntfy stream.
 - `logs.rs` `Uploader`/`Reason`/`upload` (journal → S3 bucket) + `sigv4.rs`; `selftest.rs` `run`/`Step`/`render`; `logging.rs` `init`/`Kind`; `config.rs` `Config` (`config.toml`, `deny_unknown_fields`).
-- TRANSITIONAL: `bin/wsconnect.rs`, `migrate.rs`, `update::called_by_updater`.
+- `unit.rs` `sync`: installs/updates the shipped systemd user unit at daemon start.
+- TRANSITIONAL: `logs::migrate_key_names` (+ `OLD_*_VAR`), `update::called_by_updater`.
 - `laptop/dist/`: unit + example config; `laptop/kdeconnect/`: pin, deps, patches, `build`, `kdeconnectd.service`.
 
 ## Data flow
@@ -65,7 +66,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Check**: clippy `--all-targets` clean + `cargo test` (Commands).
 - **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys, screen session key).
 - **Protocol**: README + `proto.rs` + `Proto.kt` together, `screenwire.rs` ↔ `ScreenWire.kt` likewise (README test vector asserted on both sides); bump `VERSION` in `Proto.kt` (phone reports it). Cmds 2/4 and flag 2 retired: never reuse.
-- Rename `wsconnect` → `workstation-connect` is TRANSITIONAL (`bin/wsconnect.rs`, `migrate.rs`): don't extend, remove once the laptop runs `workstation-connect.service` (README CLI). Nothing Rutger sees says `wsconnect`.
+- Name: always `workstation-connect`, never `wsconnect` (code, env vars, files, bucket). Left on purpose: `spike/` (history), the old key names in `logs.rs` (TRANSITIONAL).
 - Laptop install for real: dev-env optional group `workstation-connect` (`install/optional/workstation-connect.sh`). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
 - **Docs**: behaviour change → README. Moving/renaming a module, file or key type → update the Map/Recipes here in the same change.
 - Text (UI, docs, commits) English.
