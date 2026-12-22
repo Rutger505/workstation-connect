@@ -24,13 +24,14 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - `main.rs`: clap `Command` → module; `adb` argv0 / hidden `adb-shim` dispatched before clap. `build.rs`: `WORKSTATION_CONNECT_COMMIT`, version `v<n>` = first-parent commits touching `laptop/` since `VERSION_BASE`.
 - `daemon.rs`: `Ctx` (watch channels `status`/`paused`/`hold`/`resumes`, `epoch`, uploader, pokes), `Status`/`Mode`, main loop `idle` → `activate` → `on_phone` → cooldown; watcher tasks spawned in `run`; ctl socket `serve_socket`/`client` (text `status|watch|check|pause|resume|toggle`, JSON `CtlReq`), selftest steps run here.
 - `logic.rs`: pure decisions (`OfflineTimer`, `HotspotGate`, `KdeWatchdog`, `BtAdapterWatch`, timing consts), unit-tested.
-- `phone.rs` `Phone`: RFCOMM link actor (`Link`, `LinkEvent`, `send`, `ping`, `screen_session`); `sdp.rs` own SDP lookup; `btsock.rs` `settled`.
-- `proto.rs`: `Cmd`, `Decoder`, `Frame`, `PhoneState`, `ScreenReply`, `*_VERSION` gates. Twin: app `workstation-connect/java/com/rutger/workstationconnect/Proto.kt`.
+- `phone.rs` `Phone`: RFCOMM link actor (`Link`, `LinkEvent`, `send`, `ping`, `screen_session`, `bluetooth_release`; typed replies via `Pending` slots); `sdp.rs` own SDP lookup; `btsock.rs` `settled`.
+- `proto.rs`: `Cmd`, `Decoder`, `Frame`, `PhoneState`, `ScreenReply`, `BtReleaseReply`, `*_VERSION` gates. Twin: app `workstation-connect/java/com/rutger/workstationconnect/Proto.kt`.
 - `net.rs` `Nm`: NetworkManager over zbus (`Snapshot`), actions via nmcli (`up`, `down`, `ensure_hidden`, `known_wifi_in_range`).
 - `kde.rs` `Kde`: kdeconnectd D-Bus calls, `UNIT`, `pause_sync` + `PROVIDER_LOCK`, `systemctl`. `kdebuild.rs`: our kdeconnect build, recipe `laptop/kdeconnect/*` embedded via `FILES`, auto-rebuild unit `BUILD_UNIT`.
 - `tailscale.rs`: Tailscale IP checks, managed custom-device entry (`merge`, `without`, `load_managed`/`save_managed`/`forget_managed`; daemon manages it only while KDE Connect has a paired phone).
-- `ctl.rs`: socket client `request`, `waybar` + pure `format_waybar` (shared by waybar and the Omarchy bar). `actions.rs`: `Action`, `menu`, `run` (clip/send/browse/screen), `setup`, `report` (failure → notification + upload). `clip.rs`: clipboard type → `Kind` (what the phone can receive).
+- `ctl.rs`: socket client `request`, `waybar` + pure `format_waybar` (shared by waybar and workstation's quickshell bar via its `workstation-connect-status`). `actions.rs`: `Action`, `menu`, `run` (clip/send/browse/screen), `setup`, `report` (failure → notification + upload). `clip.rs`: clipboard type → `Kind` (what the phone can receive).
 - Screen: `screen.rs` `run` (adb candidates: device → mDNS → remembered → Tailscale, else Shizuku route), `screen_session.rs` (`request` via daemon, `Relay`, fake-phone e2e tests), `screenwire.rs` (wire crypto; twin app `scrcpy/ScreenWire.kt`), `adb_shim.rs` (fake adb, pure `answer`).
+- `bt_release.rs` `run`: `bluetooth-release` subcommand (ctl `bluetooth_release` → `Cmd::BluetoothRelease`), `parse_mac`.
 - `unpair.rs` `run`: `unpair` subcommand, best-effort steps (KDE Connect, Tailscale custom device, `screen.json`, Bluetooth bond) + summary.
 - `update.rs`: check (`ls-remote`, compare API), `watch`, `run` (clone + `cargo install --path`, transient unit `UNIT`); `update/push.rs` ntfy stream.
 - `logs.rs` `Uploader`/`Reason`/`upload` (journal → S3 bucket) + `sigv4.rs`; `selftest.rs` `run`/`Step`/`render`; `logging.rs` `init`/`Kind`; `config.rs` `Config` (`config.toml`, `deny_unknown_fields`).
@@ -45,12 +46,13 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - Phone frames: `Phone` actor → `watch<Link>` → `ctx.set(status)`; every state lands in the one `Status` → socket → `waybar`/`menu`/`status`/selftest.
 - KDE Connect: `kde_watch`/`kde_watchdog`/`bt_adapter_watch` probe and restart kdeconnectd; `tailscale_watch` exchanges IPs (`Cmd::TailscaleAddr` ↔ `PhoneState.tailscale`) into `customDevices`; `wifi_guard` → `Cmd::NetChanged`.
 - Screen (Shizuku): CLI → ctl `screen_session` → `Cmd::ScreenSession` → `ScreenReply` (key) → `Relay` ↔ phone helper; scrcpy talks to `adb_shim` over `$WSC_SCREEN_SOCK`.
+- Bluetooth release: CLI → ctl `bluetooth_release` → `Cmd::BluetoothRelease` → `BtReleaseReply` (phone's Shizuku helper disconnects the device); caller connects it afterwards.
 - Update: push (ntfy) / reconnect / poll → `update::watch` → `systemd-run` `workstation-connect update` → daemon restart.
 
 ## Recipes
 
 - **Protocol change**: README section + `proto.rs` + app `Proto.kt` together; new `*_VERSION` const, send only to phones reporting it (old apps keep working); typed frames = first byte bit 128. Parse first (+ `proto.rs` tests), then surface it (status/waybar/menu/selftest) in a separate commit.
-- **New status field shown to Rutger**: `Status` (+ `TailscaleStatus` etc.) in daemon.rs → set via `ctx.set` → `format_waybar` (+ test in ctl.rs) → menu line in actions.rs → selftest step → README status/waybar. Bar change: also dev-env's Omarchy `BarWidget.qml` (Rocky's skill).
+- **New status field shown to Rutger**: `Status` (+ `TailscaleStatus` etc.) in daemon.rs → set via `ctx.set` → `format_waybar` (+ test in ctl.rs) → menu line in actions.rs → selftest step → README status/waybar.
 - **kdeconnectd behaviour (patch)**: `laptop/kdeconnect/<name>.patch` → `patches=(…)` in `kdeconnect/build` + `FILES` in kdebuild.rs (array length) → README + Pitfall here. `embeds_whole_recipe` test checks both lists. Pin bump: `KDECONNECT_VERSION` + `KDECONNECT_SHA256` in `pin`. Ships with auto-update, daemon rebuilds.
 - **New D-Bus call to kdeconnectd**: method on `Kde` (has `CALL` timeout); on timeout `kde_poke` so the watchdog probes early. API from kdeconnect-kde `core/*.h`, `plugins/*plugin.h` (Q_SCRIPTABLE/Q_PROPERTY).
 - **Daemon decision/timing**: logic in `logic.rs` (pure, unit test) → wiring in a daemon.rs watcher/flow → `ctx.set` for anything visible. New flow with side effects: `check(ctx, epoch)` between steps.
@@ -67,7 +69,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys, screen session key).
 - **Protocol**: README + `proto.rs` + `Proto.kt` together, `screenwire.rs` ↔ `ScreenWire.kt` likewise (README test vector asserted on both sides); bump `VERSION` in `Proto.kt` (phone reports it). Cmds 2/4 and flag 2 retired: never reuse.
 - Name: always `workstation-connect`, never `wsconnect` (code, env vars, files, bucket). Left on purpose: `spike/` (history), the old key names in `logs.rs` (TRANSITIONAL).
-- Laptop install for real: dev-env optional group `workstation-connect` (`install/optional/workstation-connect.sh`). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
+- Laptop install for real: Rutger505/workstation optional group `workstation-connect` (`install/optional/workstation-connect{,.arch,.fedora}.sh`: cargo install, unit, config, portal, Tailscale + ufw). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
 - **Docs**: behaviour change → README. Moving/renaming a module, file or key type → update the Map/Recipes here in the same change.
 - Text (UI, docs, commits) English.
 
@@ -85,7 +87,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 
 - Unit tests per module; pure logic in `logic.rs`, `format_waybar`, `adb_shim::answer`, parsers. Screen route e2e: `screen_session.rs` tests against `fake_phone` (TCP); `real_scrcpy` (ignored) with installed scrcpy: bump its fake adb command list on every scrcpy upgrade.
 - Hardware (laptop BT, hotspot flow, trackpad, typing): Rutger. Logs land in the bucket (`logs.rs`); `workstation-connect selftest` = his report.
-- Status: protocol v6/v7/v8 (+ Shizuku `screen` route) untested on hardware. Phone typing works (2026-12-07). v5 RFCOMM link untested since `btsock::settled` (e166f98). Auto hotspot flow untested since BT tethering was dropped. Laptop: Acer A715-42G, MT7921; also Rutger's desktop (Omarchy, Realtek USB BT).
+- Status: protocol v6/v7/v8/v9 (+ Shizuku `screen` route, Bluetooth release) untested on hardware. Phone typing works (2026-12-07). v5 RFCOMM link untested since `btsock::settled` (e166f98). Auto hotspot flow untested since BT tethering was dropped. Laptop: Acer A715-42G, MT7921; also Rutger's desktop (workstation, Realtek USB BT).
 
 ## Pitfalls
 

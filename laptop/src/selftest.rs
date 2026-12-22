@@ -1,6 +1,7 @@
 //! `workstation-connect selftest`: step-by-step check of daemon, phone link, hotspot and KDE Connect with
 //! timings. Phone link + hotspot run inside the daemon (ctl socket) so they don't fight its state
-//! machine. Afterwards: report + logs to the bucket, report handed to Rocky via someclaw-thread.
+//! machine. Afterwards: report + logs to the bucket, report handed to Rocky as a new T3 Code thread (workstation's
+//! `t3-thread`).
 
 use crate::config::Config;
 use crate::kde::{KEY_PLUGINS, Kde};
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -501,24 +502,27 @@ async fn upload(report: &str) -> Result<Option<String>> {
     }
 }
 
-/// Hands the report to Rocky: `someclaw-thread send new -`, report on stdin. Returns its output.
-async fn send_to_rocky(text: &str) -> Result<String> {
-    let mut child = Command::new("someclaw-thread")
-        .args(["send", "new", "-"])
+/// Runs workstation's `t3-thread` (T3 Code CLI on the rocky VM over ssh), `stdin` piped in.
+async fn t3_thread(args: &[&str], stdin: Option<&str>) -> Result<String> {
+    let mut child = Command::new("t3-thread")
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("someclaw-thread: {e} (dev-env on PATH?)"))?;
-    let mut stdin = child.stdin.take().expect("piped");
-    stdin.write_all(text.as_bytes()).await?;
-    drop(stdin);
+        .map_err(|e| anyhow::anyhow!("t3-thread: {e} (workstation's bin on PATH?)"))?;
+    let mut pipe = child.stdin.take().expect("piped");
+    if let Some(text) = stdin {
+        pipe.write_all(text.as_bytes()).await?;
+    }
+    drop(pipe);
     let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
         .await
-        .map_err(|_| anyhow::anyhow!("someclaw-thread: no answer after 60 s"))??;
+        .map_err(|_| anyhow::anyhow!("t3-thread {}: no answer after 60 s", args[0]))??;
     if !out.status.success() {
         bail!(
-            "someclaw-thread: {}: {}",
+            "t3-thread {}: {}: {}",
+            args[0],
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         );
@@ -526,10 +530,41 @@ async fn send_to_rocky(text: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// First http(s) URL in someclaw-thread's output.
-pub fn find_url(out: &str) -> Option<&str> {
-    out.split_whitespace()
-        .find(|w| w.starts_with("https://") || w.starts_with("http://"))
+/// Hands the report to Rocky in a new thread of this repo's project. Returns the thread id.
+async fn send_to_rocky(text: &str) -> Result<String> {
+    let out = t3_thread(
+        &[
+            "start",
+            "--title",
+            "workstation-connect selftest",
+            "workstation-connect",
+            "-",
+        ],
+        Some(text),
+    )
+    .await?;
+    thread_id(&out)
+        .map(String::from)
+        .ok_or_else(|| anyhow::anyhow!("t3-thread start: no thread id in its output: {out:?}"))
+}
+
+/// `t3 thread start` prints only the new thread's id; the last line, in case anything precedes it.
+fn thread_id(out: &str) -> Option<&str> {
+    out.lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .filter(|l| !l.contains(char::is_whitespace))
+}
+
+/// The thread's web link: `t3 thread start` has none, `t3 thread show --json` does.
+async fn thread_link(id: &str) -> Result<String> {
+    let out = t3_thread(&["show", "--json", id], None).await?;
+    link_of(&out).ok_or_else(|| anyhow::anyhow!("t3-thread show: no thread.link in its JSON"))
+}
+
+fn link_of(show_json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(show_json).ok()?;
+    v.pointer("/thread/link")?.as_str().map(String::from)
 }
 
 pub async fn run(no_hotspot: bool, no_send: bool) -> Result<()> {
@@ -628,14 +663,18 @@ pub async fn run(no_hotspot: bool, no_send: bool) -> Result<()> {
             "workstation-connect selftest from {host}: please analyse and fix failures ({where_})\n\n{report}"
         );
         match send_to_rocky(&text).await {
-            Ok(out) => {
-                println!("{out}");
-                match find_url(&out) {
-                    Some(u) => println!("thread: {u}"),
-                    None => println!("handed to Rocky (no thread URL in the output)"),
+            Ok(id) => {
+                info!(thread = %id, "selftest report handed to Rocky");
+                match thread_link(&id).await {
+                    Ok(link) => println!("handed to Rocky: {link}"),
+                    Err(e) => {
+                        warn!("selftest: thread link for {id}: {e:#}");
+                        println!("handed to Rocky: T3 thread {id} (no link: {e:#})");
+                    }
                 }
             }
             Err(e) => {
+                warn!("selftest: not handed to Rocky: {e:#}");
                 println!("not handed to Rocky: {e:#}");
                 match &key {
                     Some(k) => {
@@ -774,11 +813,18 @@ mod tests {
     }
 
     #[test]
-    fn finds_thread_url() {
-        assert_eq!(
-            find_url("action: new\nthread: abc\nurl: https://rocky.example/t/abc\n"),
-            Some("https://rocky.example/t/abc")
-        );
-        assert_eq!(find_url("nothing"), None);
+    fn parses_thread_id() {
+        assert_eq!(thread_id("4eff253f-0d9c\n"), Some("4eff253f-0d9c"));
+        assert_eq!(thread_id("warming up\n4eff253f-0d9c\n\n"), Some("4eff253f-0d9c"));
+        assert_eq!(thread_id(""), None);
+        assert_eq!(thread_id("Thread failed to start"), None);
+    }
+
+    #[test]
+    fn parses_thread_link() {
+        let show = r#"{"thread":{"threadId":"t1","link":"https://app.t3.codes/threads/env/t1"},"error":null}"#;
+        assert_eq!(link_of(show).as_deref(), Some("https://app.t3.codes/threads/env/t1"));
+        assert_eq!(link_of(r#"{"thread":{"threadId":"t1"}}"#), None);
+        assert_eq!(link_of("not json"), None);
     }
 }
