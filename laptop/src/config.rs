@@ -27,7 +27,7 @@ pub struct Config {
     pub ignore_ssids: Vec<String>,
     /// KDE Connect device id or name of the phone. Default: first paired smartphone.
     pub kdeconnect_device: Option<String>,
-    /// Menu command reading entries on stdin (dmenu mode). Default: walker/fuzzel/wofi/rofi, first found.
+    /// Menu command reading entries on stdin (dmenu mode). Default: workstation-menu/walker/fuzzel/wofi/rofi, first found.
     pub menu: Option<Vec<String>>,
     /// Install updates of GitHub main right away (false: waybar marker + menu item only).
     #[serde(default = "yes")]

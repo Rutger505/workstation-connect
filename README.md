@@ -317,7 +317,7 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   keeps them off across reboots, so the list must survive them too); no list on resume → `lan` +
   `bluetooth`. The daemon doesn't stay paused across its restarts or reboots: the watchdog then turns
   them back on.
-- `menu`: walker/fuzzel/wofi/rofi (dmenu mode), first found; override with `menu = [...]` in config.
+- `menu`: workstation-menu/walker/fuzzel/wofi/rofi (dmenu mode), first found; override with `menu = [...]` in config.
   First line: installed version + update state from a fresh check (socket `check`, waits at most
   3 s, usually under 1 s: `git ls-remote`, compare API only for a new main commit), e.g.
   `workstation-connect v12 · up to date` / `· newer version on GitHub (abc1234)` / `· update check failed`
