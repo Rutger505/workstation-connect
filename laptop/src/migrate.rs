@@ -2,11 +2,10 @@
 //! Idempotent and best-effort: failures are logged, the daemon starts anyway.
 //! Remove together with src/bin/wsconnect.rs (and the old unit names in logs.rs / update.rs)
 //! once every laptop runs workstation-connect.service: no ~/.config/systemd/user/wsconnect.service,
-//! no "rutger.wsconnect" in ~/.config/omarchy/shell.json, no `wsconnect` in the cargo bin dir.
+//! no `wsconnect` in the cargo bin dir.
 
 use crate::config::xdg_config;
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::{info, warn};
@@ -15,8 +14,6 @@ const OLD: &str = "wsconnect";
 const NEW: &str = "workstation-connect";
 const OLD_UNIT: &str = "wsconnect.service";
 const NEW_UNIT: &str = "workstation-connect.service";
-const OLD_PLUGIN: &str = "rutger.wsconnect";
-const NEW_PLUGIN: &str = "rutger.workstation-connect";
 const UNIT_FILE: &str = include_str!("../dist/workstation-connect.service");
 
 pub enum Outcome {
@@ -70,9 +67,6 @@ pub fn run() -> Outcome {
         }
     }
 
-    try_step("omarchy shell.json", || {
-        migrate_shell_json(&xdg_config().join("omarchy"))
-    });
     if unit.as_deref() == Some(NEW_UNIT) {
         try_step("remove wsconnect shim", remove_shim);
     }
@@ -188,72 +182,14 @@ fn cgroup_unit(cgroup: &str) -> Option<&str> {
         .filter(|u| u.ends_with(".service"))
 }
 
-/// Bar layout entries with the old plugin id → new id (dropped when the new one is already
-/// there). Everything else untouched. None: nothing to change.
-fn rename_plugin(shell: &str) -> Result<Option<String>> {
-    let mut json: Value = serde_json::from_str(shell).context("parse")?;
-    let Some(layout) = json
-        .pointer_mut("/bar/layout")
-        .and_then(Value::as_object_mut)
-    else {
-        return Ok(None);
-    };
-    let id = |v: &Value| v.get("id").and_then(Value::as_str).map(str::to_string);
-    let has_new = layout
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .any(|e| id(e).as_deref() == Some(NEW_PLUGIN));
-    let mut changed = false;
-    for section in layout.values_mut().filter_map(Value::as_array_mut) {
-        if has_new {
-            let before = section.len();
-            section.retain(|e| id(e).as_deref() != Some(OLD_PLUGIN));
-            changed |= section.len() != before;
-        } else {
-            for e in section.iter_mut() {
-                if id(e).as_deref() == Some(OLD_PLUGIN) {
-                    e["id"] = Value::from(NEW_PLUGIN);
-                    changed = true;
-                }
-            }
-        }
-    }
-    Ok(changed.then(|| serde_json::to_string_pretty(&json).unwrap() + "\n"))
-}
-
-/// Only once dev-env provides the new plugin: else the bar would point at a missing widget.
-fn migrate_shell_json(omarchy: &Path) -> Result<()> {
-    let path = omarchy.join("shell.json");
-    let Ok(shell) = std::fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    if !omarchy.join("plugins").join(NEW_PLUGIN).exists() {
-        if shell.contains(OLD_PLUGIN) {
-            info!("migrate: shell.json keeps {OLD_PLUGIN}: plugin {NEW_PLUGIN} not there yet");
-        }
-        return Ok(());
-    }
-    let Some(new) = rename_plugin(&shell)? else {
-        return Ok(());
-    };
-    // Atomic replace next to the real file (shell.json may be a symlink).
-    let real = std::fs::canonicalize(&path)?;
-    let tmp = real.with_extension("json.workstation-connect-tmp");
-    std::fs::write(&tmp, new)?;
-    std::fs::rename(&tmp, &real)?;
-    info!("migrate: {}: {OLD_PLUGIN} → {NEW_PLUGIN}", path.display());
-    Ok(())
-}
-
 /// argv[0] basename of a /proc/<pid>/cmdline.
 fn argv0_name(cmdline: &[u8]) -> &[u8] {
     let arg0 = cmdline.split(|b| *b == 0).next().unwrap_or_default();
     arg0.rsplit(|b| *b == b'/').next().unwrap_or_default()
 }
 
-/// Something still started as `wsconnect` (the shim keeps argv[0]), e.g. the old bar widget's
-/// `wsconnect waybar` in a shell that hasn't reloaded shell.json yet.
+/// Something still started as `wsconnect` (the shim keeps argv[0]), e.g. an old bar's
+/// `wsconnect waybar`.
 fn old_name_in_use() -> bool {
     let me = std::process::id().to_string();
     let Ok(procs) = std::fs::read_dir("/proc") else {
@@ -275,14 +211,6 @@ fn remove_shim() -> Result<()> {
     };
     let shim = exe.with_file_name(OLD);
     if !shim.exists() {
-        return Ok(());
-    }
-    let shell = xdg_config().join("omarchy/shell.json");
-    if std::fs::read_to_string(&shell).is_ok_and(|s| s.contains(OLD_PLUGIN)) {
-        info!(
-            "migrate: keep {}: shell.json still uses {OLD_PLUGIN}",
-            shim.display()
-        );
         return Ok(());
     }
     if old_name_in_use() {
@@ -333,46 +261,6 @@ mod tests {
         assert_eq!(cgroup_unit(c), None);
         assert_eq!(cgroup_unit("12:pids:/foo.service\n"), None);
         assert_eq!(cgroup_unit(""), None);
-    }
-
-    #[test]
-    fn shell_json_renames_in_place() {
-        let s = r#"{"plugins":[{"id":"rutger.emojis"}],"bar":{"layout":{"left":[{"id":"omarchy.clock"}],"right":[{"id":"x"},{"id":"rutger.wsconnect","extra":1},{"id":"omarchy.bluetooth"}]}},"a":true}"#;
-        let out = rename_plugin(s).unwrap().unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(
-            v["bar"]["layout"]["right"],
-            serde_json::json!([{"id":"x"},{"id":"rutger.workstation-connect","extra":1},{"id":"omarchy.bluetooth"}])
-        );
-        assert_eq!(v["a"], true);
-        assert_eq!(v["plugins"], serde_json::json!([{"id":"rutger.emojis"}]));
-        // Key order is preserved.
-        assert!(out.find("\"plugins\"").unwrap() < out.find("\"bar\"").unwrap());
-        assert!(out.find("\"bar\"").unwrap() < out.find("\"a\"").unwrap());
-        assert!(!out.contains(OLD_PLUGIN));
-    }
-
-    #[test]
-    fn shell_json_no_duplicate() {
-        let s = r#"{"bar":{"layout":{"center":[{"id":"rutger.workstation-connect"}],"right":[{"id":"rutger.wsconnect"},{"id":"y"}]}}}"#;
-        let v: Value = serde_json::from_str(&rename_plugin(s).unwrap().unwrap()).unwrap();
-        assert_eq!(v["bar"]["layout"]["right"], serde_json::json!([{"id":"y"}]));
-        assert_eq!(
-            v["bar"]["layout"]["center"],
-            serde_json::json!([{"id":"rutger.workstation-connect"}])
-        );
-    }
-
-    #[test]
-    fn shell_json_unchanged() {
-        assert!(
-            rename_plugin(r#"{"bar":{"layout":{"right":[{"id":"x"}]}}}"#)
-                .unwrap()
-                .is_none()
-        );
-        assert!(rename_plugin(r#"{"bar":{}}"#).unwrap().is_none());
-        assert!(rename_plugin("{}").unwrap().is_none());
-        assert!(rename_plugin("not json").is_err());
     }
 
     #[test]

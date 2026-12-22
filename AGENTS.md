@@ -29,7 +29,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - `net.rs` `Nm`: NetworkManager over zbus (`Snapshot`), actions via nmcli (`up`, `down`, `ensure_hidden`, `known_wifi_in_range`).
 - `kde.rs` `Kde`: kdeconnectd D-Bus calls, `UNIT`, `pause_sync` + `PROVIDER_LOCK`, `systemctl`. `kdebuild.rs`: our kdeconnect build, recipe `laptop/kdeconnect/*` embedded via `FILES`, auto-rebuild unit `BUILD_UNIT`.
 - `tailscale.rs`: Tailscale IP checks, managed custom-device entry (`merge`, `without`, `load_managed`/`save_managed`/`forget_managed`; daemon manages it only while KDE Connect has a paired phone).
-- `ctl.rs`: socket client `request`, `waybar` + pure `format_waybar` (shared by waybar and the Omarchy bar). `actions.rs`: `Action`, `menu`, `run` (clip/send/browse/screen), `setup`, `report` (failure → notification + upload). `clip.rs`: clipboard type → `Kind` (what the phone can receive).
+- `ctl.rs`: socket client `request`, `waybar` + pure `format_waybar` (shared by waybar and workstation's quickshell bar via its `workstation-connect-status`). `actions.rs`: `Action`, `menu`, `run` (clip/send/browse/screen), `setup`, `report` (failure → notification + upload). `clip.rs`: clipboard type → `Kind` (what the phone can receive).
 - Screen: `screen.rs` `run` (adb candidates: device → mDNS → remembered → Tailscale, else Shizuku route), `screen_session.rs` (`request` via daemon, `Relay`, fake-phone e2e tests), `screenwire.rs` (wire crypto; twin app `scrcpy/ScreenWire.kt`), `adb_shim.rs` (fake adb, pure `answer`).
 - `unpair.rs` `run`: `unpair` subcommand, best-effort steps (KDE Connect, Tailscale custom device, `screen.json`, Bluetooth bond) + summary.
 - `update.rs`: check (`ls-remote`, compare API), `watch`, `run` (clone + `cargo install --path`, transient unit `UNIT`); `update/push.rs` ntfy stream.
@@ -49,7 +49,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 ## Recipes
 
 - **Protocol change**: README section + `proto.rs` + app `Proto.kt` together; new `*_VERSION` const, send only to phones reporting it (old apps keep working); typed frames = first byte bit 128. Parse first (+ `proto.rs` tests), then surface it (status/waybar/menu/selftest) in a separate commit.
-- **New status field shown to Rutger**: `Status` (+ `TailscaleStatus` etc.) in daemon.rs → set via `ctx.set` → `format_waybar` (+ test in ctl.rs) → menu line in actions.rs → selftest step → README status/waybar. Bar change: also dev-env's Omarchy `BarWidget.qml` (Rocky's skill).
+- **New status field shown to Rutger**: `Status` (+ `TailscaleStatus` etc.) in daemon.rs → set via `ctx.set` → `format_waybar` (+ test in ctl.rs) → menu line in actions.rs → selftest step → README status/waybar.
 - **kdeconnectd behaviour (patch)**: `laptop/kdeconnect/<name>.patch` → `patches=(…)` in `kdeconnect/build` + `FILES` in kdebuild.rs (array length) → README + Pitfall here. `embeds_whole_recipe` test checks both lists. Pin bump: `KDECONNECT_VERSION` + `KDECONNECT_SHA256` in `pin`. Ships with auto-update, daemon rebuilds.
 - **New D-Bus call to kdeconnectd**: method on `Kde` (has `CALL` timeout); on timeout `kde_poke` so the watchdog probes early. API from kdeconnect-kde `core/*.h`, `plugins/*plugin.h` (Q_SCRIPTABLE/Q_PROPERTY).
 - **Daemon decision/timing**: logic in `logic.rs` (pure, unit test) → wiring in a daemon.rs watcher/flow → `ctx.set` for anything visible. New flow with side effects: `check(ctx, epoch)` between steps.
@@ -66,7 +66,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys, screen session key).
 - **Protocol**: README + `proto.rs` + `Proto.kt` together, `screenwire.rs` ↔ `ScreenWire.kt` likewise (README test vector asserted on both sides); bump `VERSION` in `Proto.kt` (phone reports it). Cmds 2/4 and flag 2 retired: never reuse.
 - Rename `wsconnect` → `workstation-connect` is TRANSITIONAL (`bin/wsconnect.rs`, `migrate.rs`): don't extend, remove once the laptop runs `workstation-connect.service` (README CLI). Nothing Rutger sees says `wsconnect`.
-- Laptop install for real: dev-env optional group `workstation-connect` (`install/optional/workstation-connect.sh`). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
+- Laptop install for real: Rutger505/workstation optional group `workstation-connect` (`install/optional/workstation-connect{,.arch,.fedora}.sh`: cargo install, unit, config, portal, Tailscale + ufw). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
 - **Docs**: behaviour change → README. Moving/renaming a module, file or key type → update the Map/Recipes here in the same change.
 - Text (UI, docs, commits) English.
 
@@ -84,7 +84,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 
 - Unit tests per module; pure logic in `logic.rs`, `format_waybar`, `adb_shim::answer`, parsers. Screen route e2e: `screen_session.rs` tests against `fake_phone` (TCP); `real_scrcpy` (ignored) with installed scrcpy: bump its fake adb command list on every scrcpy upgrade.
 - Hardware (laptop BT, hotspot flow, trackpad, typing): Rutger. Logs land in the bucket (`logs.rs`); `workstation-connect selftest` = his report.
-- Status: protocol v6/v7/v8 (+ Shizuku `screen` route) untested on hardware. Phone typing works (2026-12-07). v5 RFCOMM link untested since `btsock::settled` (e166f98). Auto hotspot flow untested since BT tethering was dropped. Laptop: Acer A715-42G, MT7921; also Rutger's desktop (Omarchy, Realtek USB BT).
+- Status: protocol v6/v7/v8 (+ Shizuku `screen` route) untested on hardware. Phone typing works (2026-12-07). v5 RFCOMM link untested since `btsock::settled` (e166f98). Auto hotspot flow untested since BT tethering was dropped. Laptop: Acer A715-42G, MT7921; also Rutger's desktop (workstation, Realtek USB BT).
 
 ## Pitfalls
 

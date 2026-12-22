@@ -72,7 +72,7 @@ enum Command {
     /// One-time kdeconnectd setup: notifications to phone, Bluetooth link, share folder.
     Setup,
     /// Check daemon, phone link, hotspot and KDE Connect step by step; upload the report + logs
-    /// and hand it to Rocky (someclaw-thread).
+    /// and hand it to Rocky (new T3 Code thread via `t3-thread`).
     Selftest {
         /// Skip the hotspot test (turns the phone's hotspot on and off).
         #[arg(long)]
