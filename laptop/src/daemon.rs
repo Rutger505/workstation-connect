@@ -1898,6 +1898,11 @@ enum CtlReq {
     /// Open a screen session on the phone (Shizuku route of `screen`); answers with the key, so
     /// never log the answer.
     ScreenSession,
+    /// Ask the phone to disconnect a Bluetooth device (`AA:BB:CC:DD:EE:FF`) before the laptop
+    /// connects it.
+    BluetoothRelease {
+        mac: String,
+    },
 }
 
 impl CtlReq {
@@ -1907,6 +1912,7 @@ impl CtlReq {
             CtlReq::SelftestHotspot => "selftest_hotspot",
             CtlReq::Upload { .. } => "upload",
             CtlReq::ScreenSession => "screen_session",
+            CtlReq::BluetoothRelease { .. } => "bluetooth_release",
         }
     }
 }
@@ -1933,7 +1939,51 @@ async fn handle(ctx: &Arc<Ctx>, req: CtlReq) -> serde_json::Value {
                 json!({"error": format!("{e:#}")})
             }
         },
+        CtlReq::BluetoothRelease { mac } => match bluetooth_release(ctx, &mac).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(mac, "bluetooth release: {e:#}");
+                json!({"error": format!("{e:#}")})
+            }
+        },
     }
+}
+
+/// The phone polls up to 4 s for the device to drop.
+const BT_RELEASE_REPLY: Duration = Duration::from_secs(6);
+
+/// Ctl `bluetooth_release`: `{"status": "released" | "not_connected"}`.
+async fn bluetooth_release(ctx: &Ctx, mac: &str) -> Result<serde_json::Value> {
+    use crate::proto::BtReleaseOutcome;
+    let addr = crate::bt_release::parse_mac(mac)?;
+    let mac = bluer::Address(addr);
+    let link = ctx.phone.link();
+    let Some(st) = link.state.filter(|_| link.connected) else {
+        bail!("phone not connected over Bluetooth");
+    };
+    if st.version < proto::BT_RELEASE_VERSION {
+        bail!(
+            "phone app v{} predates Bluetooth release (v{}): update the app",
+            st.version,
+            proto::BT_RELEASE_VERSION
+        );
+    }
+    if !st.shizuku {
+        bail!("Shizuku isn't running on the phone (needs wireless debugging once after a reboot)");
+    }
+    let t = Instant::now();
+    let reply = ctx.phone.bluetooth_release(addr, BT_RELEASE_REPLY).await?;
+    let status = match reply.outcome {
+        BtReleaseOutcome::Released => "released",
+        BtReleaseOutcome::NotConnected => "not_connected",
+        BtReleaseOutcome::NoHelper => bail!("phone: Shizuku helper not running"),
+        BtReleaseOutcome::Failed(reason) => bail!("phone: disconnecting {mac} failed: {reason}"),
+        BtReleaseOutcome::Unknown(s) => {
+            bail!("phone: Bluetooth release failed with unknown status {s}")
+        }
+    };
+    info!(%mac, status, ms = t.elapsed().as_millis() as u64, "bluetooth release");
+    Ok(serde_json::json!({"status": status}))
 }
 
 /// Phone bind + listener open; the CLI waits a bit longer for the whole request.

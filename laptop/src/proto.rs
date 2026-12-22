@@ -5,6 +5,8 @@
 //! v7: state flag 32, phone's Tailscale app paused (Extreme Battery Saver); address then 0.0.0.0.
 //! v8: screen session ([`Cmd::ScreenSession`] → typed frame [`ScreenReply`]); typed frames = first
 //! byte with bit 128 set (never a state flag).
+//! v9: Bluetooth release ([`Cmd::BluetoothRelease`] → typed frame [`BtReleaseReply`]): the phone
+//! disconnects a Bluetooth device (speaker) so the laptop can connect it.
 
 use serde::Serialize;
 use std::net::Ipv4Addr;
@@ -30,6 +32,13 @@ pub enum Cmd {
     /// Open (or replace) the phone's screen session; the phone answers with a [`ScreenReply`]
     /// echoing this request id. Only for phones reporting version >= 8 ([`SCREEN_VERSION`]).
     ScreenSession(u8),
+    /// Disconnect this Bluetooth device on the phone; the phone answers with a
+    /// [`BtReleaseReply`] echoing `req`. MAC in written order (`AA:..:FF` → `[0xAA, .., 0xFF]`).
+    /// Only for phones reporting version >= 9 ([`BT_RELEASE_VERSION`]).
+    BluetoothRelease {
+        req: u8,
+        mac: [u8; 6],
+    },
 }
 
 impl Cmd {
@@ -41,6 +50,7 @@ impl Cmd {
             Cmd::Ping => 5,
             Cmd::TailscaleAddr(_) => 6,
             Cmd::ScreenSession(_) => 7,
+            Cmd::BluetoothRelease { .. } => 8,
         }
     }
 
@@ -50,6 +60,10 @@ impl Cmd {
         match self {
             Cmd::TailscaleAddr(ip) => payload.extend_from_slice(&ip.octets()),
             Cmd::ScreenSession(req) => payload.push(req),
+            Cmd::BluetoothRelease { req, mac } => {
+                payload.push(req);
+                payload.extend_from_slice(&mac);
+            }
             Cmd::Off | Cmd::On | Cmd::NetChanged | Cmd::Ping => {}
         }
         let mut f = Vec::with_capacity(1 + payload.len());
@@ -65,6 +79,8 @@ pub const NET_CHANGED_VERSION: u8 = 2;
 pub const TAILSCALE_VERSION: u8 = 6;
 /// First phone protocol version that understands [`Cmd::ScreenSession`].
 pub const SCREEN_VERSION: u8 = 8;
+/// First phone protocol version that understands [`Cmd::BluetoothRelease`].
+pub const BT_RELEASE_VERSION: u8 = 9;
 
 const FLAG_SHIZUKU: u8 = 1;
 // 2 (was "Bluetooth tethered") unused: never reuse.
@@ -75,6 +91,9 @@ const FLAG_TAILSCALE_PAUSED: u8 = 32;
 /// First byte with this bit = typed frame (type = byte & 127), not state. Never a state flag.
 const TYPED: u8 = 128;
 const TYPE_SCREEN_REPLY: u8 = 1;
+const TYPE_BT_RELEASE_REPLY: u8 = 2;
+/// Longest failure reason the phone sends in a [`BtReleaseReply`].
+const BT_RELEASE_REASON_MAX: usize = 200;
 
 /// Splits a byte stream into frames, whatever chunks the reads return.
 #[derive(Debug, Default)]
@@ -127,6 +146,7 @@ pub struct PhoneState {
 pub enum Frame {
     State(PhoneState),
     ScreenReply(ScreenReply),
+    BtReleaseReply(BtReleaseReply),
     /// Typed frame of a type this laptop doesn't know (newer phone): ignored.
     UnknownTyped(u8),
 }
@@ -140,6 +160,7 @@ impl Frame {
         }
         match first & !TYPED {
             TYPE_SCREEN_REPLY => ScreenReply::parse(&b[1..]).map(Frame::ScreenReply),
+            TYPE_BT_RELEASE_REPLY => BtReleaseReply::parse(&b[1..]).map(Frame::BtReleaseReply),
             t => Some(Frame::UnknownTyped(t)),
         }
     }
@@ -223,6 +244,49 @@ impl ScreenReply {
             1 => ScreenOutcome::NoHelper,
             2 => ScreenOutcome::Failed,
             s => ScreenOutcome::Unknown(s),
+        };
+        Some(Self { req, outcome })
+    }
+}
+
+/// Phone's answer to [`Cmd::BluetoothRelease`]: `[130, req, status]`, status 2 followed by a
+/// UTF-8 reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtReleaseReply {
+    /// Request id from [`Cmd::BluetoothRelease`].
+    pub req: u8,
+    pub outcome: BtReleaseOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtReleaseOutcome {
+    /// Status 0: the phone disconnected the device.
+    Released,
+    /// Status 1: Shizuku helper not running.
+    NoHelper,
+    /// Status 2: disconnecting failed, with the phone's reason.
+    Failed(String),
+    /// Status 3: the device isn't connected to the phone.
+    NotConnected,
+    /// Any other status (newer phone).
+    Unknown(u8),
+}
+
+impl BtReleaseReply {
+    /// `b` = the frame without its type byte. Bytes after the status are ignored unless it's 2.
+    fn parse(b: &[u8]) -> Option<Self> {
+        let [req, status, ref rest @ ..] = *b else {
+            return None;
+        };
+        let outcome = match status {
+            0 => BtReleaseOutcome::Released,
+            1 => BtReleaseOutcome::NoHelper,
+            2 => {
+                let reason = &rest[..rest.len().min(BT_RELEASE_REASON_MAX)];
+                BtReleaseOutcome::Failed(String::from_utf8_lossy(reason).into_owned())
+            }
+            3 => BtReleaseOutcome::NotConnected,
+            s => BtReleaseOutcome::Unknown(s),
         };
         Some(Self { req, outcome })
     }
@@ -375,6 +439,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_bt_release_reply() {
+        let out = |f: &[u8]| match Frame::parse(f) {
+            Some(Frame::BtReleaseReply(r)) => (r.req, r.outcome),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(out(&[130, 7, 0]), (7, BtReleaseOutcome::Released));
+        assert_eq!(out(&[130, 8, 1]), (8, BtReleaseOutcome::NoHelper));
+        assert_eq!(out(&[130, 9, 3]), (9, BtReleaseOutcome::NotConnected));
+        assert_eq!(out(&[130, 10, 42]), (10, BtReleaseOutcome::Unknown(42)));
+        // Extra bytes after a status without a reason: ignored.
+        assert_eq!(out(&[130, 11, 0, 5]), (11, BtReleaseOutcome::Released));
+    }
+
+    #[test]
+    fn parses_bt_release_errors() {
+        let out = |f: &[u8]| match Frame::parse(f) {
+            Some(Frame::BtReleaseReply(r)) => (r.req, r.outcome),
+            other => panic!("{other:?}"),
+        };
+        let mut f = vec![130, 4, 2];
+        f.extend_from_slice("Shizuku denied".as_bytes());
+        assert_eq!(
+            out(&f),
+            (4, BtReleaseOutcome::Failed("Shizuku denied".into()))
+        );
+        assert_eq!(
+            out(&[130, 5, 2]),
+            (5, BtReleaseOutcome::Failed(String::new()))
+        );
+        // Invalid UTF-8: lossy.
+        assert_eq!(
+            out(&[130, 6, 2, b'a', 0xff, b'b']),
+            (6, BtReleaseOutcome::Failed("a\u{fffd}b".into()))
+        );
+        // Longer than 200 bytes: cut.
+        let mut long = vec![130, 1, 2];
+        long.extend([b'x'; 250]);
+        let (_, BtReleaseOutcome::Failed(r)) = out(&long) else {
+            panic!();
+        };
+        assert_eq!(r.len(), 200);
+        // Truncated.
+        assert_eq!(Frame::parse(&[130, 1]), None);
+        assert_eq!(Frame::parse(&[130]), None);
+    }
+
+    #[test]
     fn screen_offer_debug_hides_key() {
         let Some(Frame::ScreenReply(r)) = Frame::parse(&screen_ok(0, &[])) else {
             panic!();
@@ -399,6 +510,14 @@ mod tests {
             [5, 6, 0, 0, 0, 0]
         );
         assert_eq!(Cmd::ScreenSession(200).frame(), [2, 7, 200]);
+        assert_eq!(
+            Cmd::BluetoothRelease {
+                req: 9,
+                mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+            }
+            .frame(),
+            [8, 8, 9, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+        );
     }
 
     #[test]

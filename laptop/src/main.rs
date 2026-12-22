@@ -1,5 +1,6 @@
 mod actions;
 mod adb_shim;
+mod bt_release;
 mod btsock;
 mod clip;
 mod config;
@@ -63,6 +64,12 @@ enum Command {
     Browse,
     /// Phone screen in a window (scrcpy over wireless debugging, else via the app's Shizuku helper).
     Screen,
+    /// Ask the phone to disconnect a Bluetooth device (e.g. a speaker) before the laptop connects
+    /// it. Prints "released" or "not connected on the phone"; errors: stderr, exit code 1.
+    BluetoothRelease {
+        /// Device address, AA:BB:CC:DD:EE:FF.
+        mac: String,
+    },
     /// Fake `adb` for scrcpy on the Shizuku route (also run as a symlink named `adb`).
     #[command(hide = true)]
     AdbShim {
@@ -125,6 +132,7 @@ impl Command {
             Command::Send { .. } => "send",
             Command::Browse => "browse",
             Command::Screen => "screen",
+            Command::BluetoothRelease { .. } => "bluetooth-release",
             Command::AdbShim { .. } => "adb-shim",
             Command::Setup => "setup",
             Command::Selftest { .. } => "selftest",
@@ -223,10 +231,12 @@ async fn run() -> Result<()> {
             | Command::Browse
             | Command::Screen
             | Command::Unpair { .. }
+            | Command::BluetoothRelease { .. }
     );
     if action {
         // Started from waybar/binds/menus: stderr goes nowhere, so also log to the journal.
-        // Unpair too: what it removed belongs in the uploaded logs.
+        // Unpair too: what it removed belongs in the uploaded logs. Bluetooth release: run by
+        // scripts.
         let level = match config::Config::load() {
             Ok(c) => c.log_level,
             Err(_) => None, // the action itself logs config problems
@@ -244,6 +254,7 @@ async fn run() -> Result<()> {
         Command::Send { files } => actions::run(actions::Action::SendFiles, files).await,
         Command::Browse => actions::run(actions::Action::Browse, vec![]).await,
         Command::Screen => actions::run(actions::Action::Screen, vec![]).await,
+        Command::BluetoothRelease { mac } => bt_release::run(&mac).await,
         Command::AdbShim { .. } => unreachable!("dispatched in main"),
         Command::Setup => actions::setup().await,
         Command::Unpair { keep_bluetooth } => unpair::run(keep_bluetooth).await,

@@ -47,7 +47,7 @@ known while the Bluetooth link is up): `phone_paused` true, the kept phone addre
 devices) is dead; waybar text gets `󰀦`, class adds `tailscale-paused`, tooltip + menu info line say
 "KDE Connect over Tailscale is down: Tailscale is paused on the phone …", selftest e. fails with it.
 
-Protocol v8 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
+Protocol v9 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
 service UUID `6f2b0010-3c1d-4e8a-9f41-7a5d2c9e0b10`, SDP name "Workstation Connect", channel via SDP
 (laptop does its own SDP lookup, cached until a connect fails; not BlueZ ConnectProfile, which
 browses a device once per bluetoothd run and then misses a service added later).
@@ -67,8 +67,13 @@ link up while awake, reconnecting when it drops. Several laptops may be connecte
   and the phone answers on that link with a screen reply (below). A new request (from any laptop)
   replaces the previous session. Used by `screen` when wireless debugging can't reach the phone
   ("Screen session wire format" below).
+- Laptop → phone, `8` Bluetooth release (v9+ phones only): `[8, 8, req, a, b, c, d, e, f]`, `req` =
+  request id (u8, laptop picks, echoed in the reply), then the device's MAC in written order
+  (`AA:BB:CC:DD:EE:FF` → `0xAA … 0xFF`). The phone disconnects that Bluetooth device (a speaker it
+  holds) through its Shizuku helper, waits up to 4 s for it to drop and answers with a Bluetooth
+  release reply (below). Used by `bluetooth-release` before the laptop connects the device itself.
 - Phone → laptop, state (>= 4 bytes, extra ignored): `[flags, battery %, signal 0-4|255, version,
-  tailscale a, b, c, d]` (version 8), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
+  tailscale a, b, c, d]` (version 9), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
   command failed, 32 Tailscale app paused (v7: Extreme Battery Saver; its VPN keeps a dead address,
   so the address is sent as `0.0.0.0`) (2 retired). Tailscale: the phone's Tailscale IPv4 (its VPN
   network only, never the carrier's CGNAT 100.64/10 address on mobile data), `0.0.0.0`
@@ -82,6 +87,9 @@ link up while awake, reconnecting when it drops. Several laptops may be connecte
   one-time secret of that session (only sent over this encrypted, bonded link; never logged). Addrs:
   the phone's up, non-loopback IPv4s (hotspot gateway, Wi-Fi, Tailscale), n ≤ 8 (frame ≤ 74 bytes).
   Extra bytes after the addresses are ignored.
+  `130` Bluetooth release reply (v9): `[130, req, status]`, status 0 released, 1 no Shizuku helper,
+  2 failed, followed by a UTF-8 reason (≤ 200 bytes; parsed lossily), 3 the device isn't connected
+  to the phone; other statuses = unknown (newer phone).
 
 **Screen session wire format** v1 (laptop `screenwire.rs`, app `ScreenWire.kt`): the laptop connects
 to `addr:port` from the screen reply over plain TCP (tries all addrs + the phone's Tailscale IP in
@@ -278,14 +286,17 @@ done; at once while an auto-update runs), `watch` (status line on every change),
 `{"cmd": "upload", "reason": "<reason>", "report": "…"}` (→ `{"key": …}`, null when upload off),
 `{"cmd": "screen_session"}` (phone opens a screen session, protocol cmd 7; → `{"session": "<8 hex>",
 "port": n, "key": "<64 hex>", "addrs": ["a.b.c.d", …], "tailscale": "<phone Tailscale IPv4>"|null}`,
-the key is secret: never log it; errors when the link is down, the app predates v8 or Shizuku is off);
+the key is secret: never log it; errors when the link is down, the app predates v8 or Shizuku is off),
+`{"cmd": "bluetooth_release", "mac": "AA:BB:CC:DD:EE:FF"}` (phone disconnects that device, protocol
+cmd 8; → `{"status": "released" | "not_connected"}`; errors for a malformed MAC, link down, app
+older than v9, Shizuku off, or the phone's failure reason; waits ≤ 6 s for the phone);
 errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) and `commit` (its full build commit),
 `update` (only when outdated: `installed`, `latest`, `state` = `available | updating | failed`) and
 `update_check` (last finished check: `at` unix seconds, `outcome` = `up_to_date | outdated | failed`,
 `latest` short commit, `error`; null before the first check or with an unknown build commit),
 `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
 
-CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | setup | unpair [--keep-bluetooth] | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
+CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | bluetooth-release <MAC> | setup | unpair [--keep-bluetooth] | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
 - `unpair`: forgets the phone on the laptop, each step best-effort, summary per step (`OK`/`SKIP`/`FAIL`),
   exit code 1 on any failure: KDE Connect `unpair` on the phone's device (`kdeconnect_device`, else the
   first paired phone; kdeconnectd sends `pair: false`, so a reachable phone's app drops the pairing too,
@@ -296,6 +307,11 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   phone. The running daemon manages the phone's custom device only while KDE Connect has a paired phone
   (checked every 15 s while there is none), so it doesn't re-add it; without the bond its link shows
   `not-paired` and never starts a Bluetooth pairing itself. Logs to the journal like the actions.
+- `bluetooth-release <MAC>`: asks the phone to disconnect a Bluetooth device (e.g. a speaker) so the
+  laptop can connect it; connecting is the caller's job (a workstation script runs this, then
+  `bluetoothctl connect`). Prints `released` or `not connected on the phone`, exit 0; anything else
+  (daemon not running, link down, old app, Shizuku off, phone failed) → reason on stderr, exit 1, at
+  once when the daemon or link is down. Logs to the journal like the actions.
 - `pause`: auto hotspot off and KDE Connect fully off (all link providers); `resume` restores them.
   The disabled list lives in `~/.local/state/workstation-connect/kde-paused-providers` (kdeconnectd
   keeps them off across reboots, so the list must survive them too); no list on resume → `lan` +

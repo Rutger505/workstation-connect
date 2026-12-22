@@ -5,7 +5,9 @@
 //! why not BlueZ ConnectProfile), then a plain RFCOMM socket to it with auth + encryption. The
 //! channel is cached until a connect to it fails.
 
-use crate::proto::{self, Cmd, Decoder, Frame, PhoneState, ScreenOutcome, ScreenReply};
+use crate::proto::{
+    self, BtReleaseReply, Cmd, Decoder, Frame, PhoneState, ScreenOutcome, ScreenReply,
+};
 use crate::sdp;
 use anyhow::{Context, Result, anyhow, bail};
 use bluer::rfcomm::stream::{OwnedReadHalf, OwnedWriteHalf};
@@ -14,6 +16,7 @@ use bluer::{Address, ErrorKind, Session};
 use serde::Serialize;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -111,8 +114,53 @@ impl std::error::Error for Diagnosed {}
 
 type Request = (Cmd, oneshot::Sender<Result<()>>);
 
-/// The screen session request waiting for its reply: (request id, where the reply goes).
-type PendingScreen = Arc<std::sync::Mutex<Option<(u8, oneshot::Sender<ScreenReply>)>>>;
+/// A request waiting for its typed reply: (request id, where the reply goes).
+type Slot<T> = Arc<std::sync::Mutex<Option<(u8, oneshot::Sender<T>)>>>;
+
+/// One slot per request/reply kind: only one request of a kind is pending at a time.
+#[derive(Clone, Default)]
+struct Pending {
+    screen: Slot<ScreenReply>,
+    bt_release: Slot<BtReleaseReply>,
+}
+
+impl Pending {
+    /// A reply can't come over a dead link: fail the waiting requests now.
+    fn link_down(&self) {
+        drop_pending("screen session", &self.screen);
+        drop_pending("bluetooth release", &self.bt_release);
+    }
+}
+
+fn drop_pending<T>(what: &str, slot: &Slot<T>) {
+    if let Some((req, _)) = slot.lock().ok().and_then(|mut p| p.take()) {
+        debug!(req, "{what}: link down, dropping the pending request");
+    }
+}
+
+/// Hands a reply to the request waiting for it; replies to other or no requests are dropped.
+fn deliver<T>(what: &str, slot: &Slot<T>, req: u8, reply: T) {
+    let Ok(mut pending) = slot.lock() else {
+        warn!("{what}: lock poisoned, reply dropped");
+        return;
+    };
+    match pending.take() {
+        Some((waiting, tx)) if waiting == req => {
+            if tx.send(reply).is_err() {
+                debug!(req, "{what}: caller gone before the reply");
+            }
+        }
+        Some(other) => {
+            debug!(
+                req,
+                waiting = other.0,
+                "{what}: reply to another request, dropped"
+            );
+            *pending = Some(other);
+        }
+        None => debug!(req, "{what}: reply nobody waits for, dropped"),
+    }
+}
 
 #[derive(Clone)]
 pub struct Phone {
@@ -121,8 +169,9 @@ pub struct Phone {
     kick: Arc<Notify>,
     events: broadcast::Sender<LinkEvent>,
     last_error: Arc<std::sync::Mutex<Option<String>>>,
-    screen: PendingScreen,
-    screen_req: Arc<std::sync::atomic::AtomicU8>,
+    pending: Pending,
+    screen_req: Arc<AtomicU8>,
+    bt_release_req: Arc<AtomicU8>,
 }
 
 impl Phone {
@@ -132,7 +181,7 @@ impl Phone {
         let kick = Arc::new(Notify::new());
         let (events, _) = broadcast::channel(16);
         let last_error = Arc::default();
-        let screen = PendingScreen::default();
+        let pending = Pending::default();
         tokio::spawn(run(
             addr,
             rx,
@@ -140,7 +189,7 @@ impl Phone {
             kick.clone(),
             events.clone(),
             Arc::clone(&last_error),
-            Arc::clone(&screen),
+            pending.clone(),
         ));
         Self {
             cmds,
@@ -148,8 +197,9 @@ impl Phone {
             kick,
             events,
             last_error,
-            screen,
+            pending,
             screen_req: Arc::default(),
+            bt_release_req: Arc::default(),
         }
     }
 
@@ -203,43 +253,68 @@ impl Phone {
     /// Ask the phone to open (or replace) its screen session and wait for its reply. Only one
     /// request is pending at a time: a newer call makes an older one fail.
     pub async fn screen_session(&self, wait: Duration) -> Result<ScreenReply> {
+        self.request(
+            "screen session",
+            &self.pending.screen,
+            &self.screen_req,
+            Cmd::ScreenSession,
+            wait,
+        )
+        .await
+    }
+
+    /// Ask the phone to disconnect a Bluetooth device and wait for its reply. Only one request
+    /// is pending at a time: a newer call makes an older one fail.
+    pub async fn bluetooth_release(&self, mac: [u8; 6], wait: Duration) -> Result<BtReleaseReply> {
+        self.request(
+            "bluetooth release",
+            &self.pending.bt_release,
+            &self.bt_release_req,
+            |req| Cmd::BluetoothRelease { req, mac },
+            wait,
+        )
+        .await
+    }
+
+    /// Send the command built from a fresh request id, wait for the typed reply in `slot`.
+    async fn request<T>(
+        &self,
+        what: &str,
+        slot: &Slot<T>,
+        next_req: &AtomicU8,
+        cmd: impl FnOnce(u8) -> Cmd,
+        wait: Duration,
+    ) -> Result<T> {
         let start = Instant::now();
-        let req = self
-            .screen_req
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let req = next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self
-                .screen
-                .lock()
-                .map_err(|_| anyhow!("screen lock poisoned"))?;
+            let mut pending = slot.lock().map_err(|_| anyhow!("{what} lock poisoned"))?;
             if let Some((old, _)) = pending.replace((req, tx)) {
-                debug!(old, req, "screen session: replacing a pending request");
+                debug!(old, req, "{what}: replacing a pending request");
             }
         }
         let clear = || {
-            if let Ok(mut p) = self.screen.lock()
+            if let Ok(mut p) = slot.lock()
                 && p.as_ref().is_some_and(|(r, _)| *r == req)
             {
                 *p = None;
             }
         };
-        debug!(req, "screen session: requesting");
-        if let Err(e) = self.send(Cmd::ScreenSession(req), wait).await {
+        debug!(req, "{what}: requesting");
+        if let Err(e) = self.send(cmd(req), wait).await {
             clear();
             return Err(e);
         }
         let res = timeout(wait.saturating_sub(start.elapsed()), rx).await;
         clear();
         let reply = res
-            .map_err(|_| anyhow!("phone didn't answer the screen session request within {wait:?}"))?
-            .map_err(|_| {
-                anyhow!("screen session request dropped (link down or a newer request)")
-            })?;
+            .map_err(|_| anyhow!("phone didn't answer the {what} request within {wait:?}"))?
+            .map_err(|_| anyhow!("{what} request dropped (link down or a newer request)"))?;
         debug!(
             req,
             ms = start.elapsed().as_millis() as u64,
-            "screen session: reply"
+            "{what}: reply"
         );
         Ok(reply)
     }
@@ -260,7 +335,7 @@ async fn run(
     kick: Arc<Notify>,
     events: broadcast::Sender<LinkEvent>,
     last_error: Arc<std::sync::Mutex<Option<String>>>,
-    screen: PendingScreen,
+    pending: Pending,
 ) {
     let mut burst = Burst::default();
     let mut step = 0;
@@ -279,7 +354,7 @@ async fn run(
             &kick,
             &mut fast_until,
             &events,
-            &screen,
+            &pending,
         )
         .instrument(info_span!("link", n))
         .await;
@@ -321,13 +396,7 @@ async fn run(
                 trace!("link event GaveUp: no listener");
             }
         }
-        // A screen reply can't come over a dead link: fail the waiting request now.
-        if let Some((req, _)) = screen.lock().ok().and_then(|mut p| p.take()) {
-            debug!(
-                req,
-                "screen session: link down, dropping the pending request"
-            );
-        }
+        pending.link_down();
         // Commands queued while offline would be stale; fail them now.
         while let Ok((cmd, reply)) = cmds.try_recv() {
             debug!("dropping queued {cmd:?}: phone disconnected");
@@ -380,7 +449,7 @@ async fn attempt(
     kick: &Notify,
     fast_until: &mut Instant,
     events: &broadcast::Sender<LinkEvent>,
-    screen: &PendingScreen,
+    pending: &Pending,
 ) -> Result<()> {
     let started = Instant::now();
     let (session, adapter) = call("open session", async {
@@ -466,7 +535,7 @@ async fn attempt(
             }
             match Frame::parse(&f) {
                 Some(Frame::State(s)) => return anyhow::Ok(s),
-                Some(other) => typed_frame(other, screen),
+                Some(other) => typed_frame(other, pending),
                 None => warn!("phone link: bad frame {f:?}"),
             }
         }
@@ -510,7 +579,7 @@ async fn attempt(
                         }
                         link.send_modify(|l| l.state = Some(s))
                     }
-                    Some(other) => typed_frame(other, screen),
+                    Some(other) => typed_frame(other, pending),
                     // Typed frames can hold a key: never dump those.
                     None if f[0] & 128 != 0 => warn!(len = f.len(), "phone link: bad typed frame {}", f[0]),
                     None => warn!("phone link: bad state frame {f:?}"),
@@ -548,8 +617,9 @@ async fn attempt(
     }
 }
 
-/// Non-state frames: screen replies go to the waiting [`Phone::screen_session`].
-fn typed_frame(f: Frame, screen: &PendingScreen) {
+/// Non-state frames: replies go to the waiting [`Phone::screen_session`] /
+/// [`Phone::bluetooth_release`].
+fn typed_frame(f: Frame, pending: &Pending) {
     match f {
         Frame::State(_) => unreachable!("state frames are handled by the caller"),
         Frame::UnknownTyped(t) => debug!(t, "phone link: unknown typed frame (newer app), ignored"),
@@ -564,29 +634,11 @@ fn typed_frame(f: Frame, screen: &PendingScreen) {
                 ),
                 other => info!(req = r.req, outcome = ?other, "screen session: phone refused"),
             }
-            let Ok(mut pending) = screen.lock() else {
-                warn!("screen session: lock poisoned, reply dropped");
-                return;
-            };
-            match pending.take() {
-                Some((req, tx)) if req == r.req => {
-                    if tx.send(r).is_err() {
-                        debug!(req, "screen session: caller gone before the reply");
-                    }
-                }
-                Some(other) => {
-                    debug!(
-                        req = r.req,
-                        waiting = other.0,
-                        "screen session: reply to another request, dropped"
-                    );
-                    *pending = Some(other);
-                }
-                None => debug!(
-                    req = r.req,
-                    "screen session: reply nobody waits for, dropped"
-                ),
-            }
+            deliver("screen session", &pending.screen, r.req, r);
+        }
+        Frame::BtReleaseReply(r) => {
+            debug!(req = r.req, outcome = ?r.outcome, "bluetooth release: phone answered");
+            deliver("bluetooth release", &pending.bt_release, r.req, r);
         }
     }
 }
@@ -685,6 +737,42 @@ pub(crate) async fn call<T, E: Into<anyhow::Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reply(req: u8) -> BtReleaseReply {
+        BtReleaseReply {
+            req,
+            outcome: proto::BtReleaseOutcome::Released,
+        }
+    }
+
+    #[test]
+    fn delivers_only_the_awaited_reply() {
+        let slot = Slot::<BtReleaseReply>::default();
+        let (tx, mut rx) = oneshot::channel();
+        *slot.lock().unwrap() = Some((5, tx));
+        deliver("test", &slot, 4, reply(4));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            slot.lock().unwrap().is_some(),
+            "other reply keeps the request"
+        );
+        deliver("test", &slot, 5, reply(5));
+        assert_eq!(rx.try_recv().unwrap(), reply(5));
+        assert!(slot.lock().unwrap().is_none());
+        deliver("test", &slot, 5, reply(5));
+    }
+
+    #[test]
+    fn link_down_drops_pending_requests() {
+        let pending = Pending::default();
+        let (tx, mut rx) = oneshot::channel();
+        *pending.bt_release.lock().unwrap() = Some((1, tx));
+        pending.link_down();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
 
     #[test]
     fn burst_gives_up_once() {
