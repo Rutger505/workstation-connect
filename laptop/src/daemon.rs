@@ -756,13 +756,16 @@ async fn try_known_wifi(ctx: &Ctx, epoch: u64, id: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// Log upload after every phone link connect outcome.
+/// Log upload after every phone link connect outcome; Bluetooth releases the phone asks for.
 async fn link_events(ctx: Arc<Ctx>) {
     let mut rx = ctx.phone.events();
     loop {
         match rx.recv().await {
             Ok(LinkEvent::Connected) => ctx.uploader.trigger(Reason::LinkOk),
             Ok(LinkEvent::GaveUp) => ctx.uploader.trigger(Reason::LinkFail),
+            Ok(LinkEvent::ReleaseRequested(r)) => {
+                tokio::spawn(crate::bt_release::for_phone(ctx.phone.clone(), r));
+            }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                 debug!("link events: {n} missed")
             }
@@ -1377,7 +1380,7 @@ async fn tailscale_watch(ctx: Arc<Ctx>) {
                     debug!("tailscale: phone (re)connected, telling it our address again");
                     ts.told = None;
                 }
-                Ok(LinkEvent::GaveUp) => {}
+                Ok(LinkEvent::GaveUp | LinkEvent::ReleaseRequested(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     debug!("tailscale: {n} link events missed, telling the phone again");
                     ts.told = None;

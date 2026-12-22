@@ -6,7 +6,8 @@
 //! channel is cached until a connect to it fails.
 
 use crate::proto::{
-    self, BtReleaseReply, Cmd, Decoder, Frame, PhoneState, ScreenOutcome, ScreenReply,
+    self, BtReleaseReply, BtReleaseRequest, Cmd, Decoder, Frame, PhoneState, ScreenOutcome,
+    ScreenReply,
 };
 use crate::sdp;
 use anyhow::{Context, Result, anyhow, bail};
@@ -65,12 +66,14 @@ const MISSING_WARN: u32 = 3;
 /// Failed connects in a row (outside the fast window after resume) that count as a failed burst.
 const BURST_FAIL: u32 = 3;
 
-/// Connect outcomes, for log uploads.
+/// Connect outcomes and requests from the phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkEvent {
     Connected,
     /// A burst of connect attempts failed (keeps retrying with backoff).
     GaveUp,
+    /// The phone wants a Bluetooth device this laptop may hold.
+    ReleaseRequested(BtReleaseRequest),
 }
 
 /// Counts failed connects since the last connect/kick; reports one GaveUp per burst.
@@ -535,7 +538,7 @@ async fn attempt(
             }
             match Frame::parse(&f) {
                 Some(Frame::State(s)) => return anyhow::Ok(s),
-                Some(other) => typed_frame(other, pending),
+                Some(other) => typed_frame(other, pending, events),
                 None => warn!("phone link: bad frame {f:?}"),
             }
         }
@@ -579,7 +582,7 @@ async fn attempt(
                         }
                         link.send_modify(|l| l.state = Some(s))
                     }
-                    Some(other) => typed_frame(other, pending),
+                    Some(other) => typed_frame(other, pending, events),
                     // Typed frames can hold a key: never dump those.
                     None if f[0] & 128 != 0 => warn!(len = f.len(), "phone link: bad typed frame {}", f[0]),
                     None => warn!("phone link: bad state frame {f:?}"),
@@ -618,8 +621,8 @@ async fn attempt(
 }
 
 /// Non-state frames: replies go to the waiting [`Phone::screen_session`] /
-/// [`Phone::bluetooth_release`].
-fn typed_frame(f: Frame, pending: &Pending) {
+/// [`Phone::bluetooth_release`], requests to the event listeners.
+fn typed_frame(f: Frame, pending: &Pending, events: &broadcast::Sender<LinkEvent>) {
     match f {
         Frame::State(_) => unreachable!("state frames are handled by the caller"),
         Frame::UnknownTyped(t) => debug!(t, "phone link: unknown typed frame (newer app), ignored"),
@@ -639,6 +642,14 @@ fn typed_frame(f: Frame, pending: &Pending) {
         Frame::BtReleaseReply(r) => {
             debug!(req = r.req, outcome = ?r.outcome, "bluetooth release: phone answered");
             deliver("bluetooth release", &pending.bt_release, r.req, r);
+        }
+        Frame::BtReleaseRequest(r) => {
+            if events.send(LinkEvent::ReleaseRequested(r)).is_err() {
+                warn!(
+                    req = r.req,
+                    "bluetooth release: requested by the phone, but no listener"
+                );
+            }
         }
     }
 }
