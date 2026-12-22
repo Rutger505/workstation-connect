@@ -6,7 +6,7 @@
 
 use crate::sigv4::{self, Credentials};
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
@@ -24,8 +24,11 @@ const DEBOUNCE: Duration = Duration::from_secs(5);
 const PUT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Whole upload incl. journalctl.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
-const ACCESS_VAR: &str = "WSCONNECT_LOGS_ACCESS_KEY";
-const SECRET_VAR: &str = "WSCONNECT_LOGS_SECRET_KEY";
+const ACCESS_VAR: &str = "WORKSTATION_CONNECT_LOGS_ACCESS_KEY";
+const SECRET_VAR: &str = "WORKSTATION_CONNECT_LOGS_SECRET_KEY";
+/// TRANSITIONAL (Dec 2026): names in a logs.env from before the rename, see [`migrate_key_names`].
+const OLD_ACCESS_VAR: &str = "WSCONNECT_LOGS_ACCESS_KEY";
+const OLD_SECRET_VAR: &str = "WSCONNECT_LOGS_SECRET_KEY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -90,7 +93,7 @@ fn cli_cursor_path() -> PathBuf {
     crate::config::state_dir().join("upload-cli.cursor")
 }
 
-fn read_cursor(path: &std::path::Path) -> Option<String> {
+fn read_cursor(path: &Path) -> Option<String> {
     match std::fs::read_to_string(path) {
         Ok(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -112,8 +115,8 @@ pub fn parse_env(text: &str) -> Option<Credentials> {
         };
         let v = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
         match k.trim() {
-            ACCESS_VAR => access = Some(v),
-            SECRET_VAR => secret = Some(v),
+            ACCESS_VAR | OLD_ACCESS_VAR => access = Some(v),
+            SECRET_VAR | OLD_SECRET_VAR => secret = Some(v),
             _ => {}
         }
     }
@@ -136,10 +139,61 @@ pub fn load_credentials() -> Result<Option<Credentials>> {
         .with_context(|| format!("{}: needs {ACCESS_VAR}= and {SECRET_VAR}=", path.display()))
 }
 
-/// `workstation-connect logs-key`: writes logs.env (mode 600). The daemon reads it per upload.
-pub fn write_key(access: &str, secret: &str) -> Result<()> {
+fn has_old_key_names(text: &str) -> bool {
+    text.contains(OLD_ACCESS_VAR) || text.contains(OLD_SECRET_VAR)
+}
+
+/// TRANSITIONAL (Dec 2026): rewrites a logs.env with the pre-rename variable names, at daemon
+/// start. Until it succeeds [`parse_env`] still reads the old names, so uploads keep working.
+/// Remove with OLD_*_VAR once every laptop logged "log upload key: renamed".
+pub fn migrate_key_names() {
+    let path = env_path();
+    match migrate_key_file(&path) {
+        Ok(true) => info!(
+            "log upload key: renamed the variables in {}",
+            path.display()
+        ),
+        Ok(false) => debug!("log upload key: no old variable names"),
+        Err(e) => warn!("log upload key: rename the variables: {e:#}"),
+    }
+}
+
+/// Ok(false): nothing to rename.
+fn migrate_key_file(path: &Path) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    if !has_old_key_names(&text) {
+        return Ok(false);
+    }
+    let key =
+        parse_env(&text).with_context(|| format!("{}: incomplete, left as is", path.display()))?;
+    write_key_file(path, &key.access, &key.secret)?;
+    Ok(true)
+}
+
+/// Mode 600, replaced atomically: a failed write never loses the key.
+fn write_key_file(path: &Path, access: &str, secret: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let tmp = path.with_extension("env.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("open {}", tmp.display()))?;
+    // mode() only applies to new files.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    writeln!(f, "{ACCESS_VAR}={access}\n{SECRET_VAR}={secret}")?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+}
+
+/// `workstation-connect logs-key`: writes logs.env (mode 600). The daemon reads it per upload.
+pub fn write_key(access: &str, secret: &str) -> Result<()> {
     if [access, secret]
         .iter()
         .any(|s| s.is_empty() || s.contains(char::is_whitespace))
@@ -148,16 +202,7 @@ pub fn write_key(access: &str, secret: &str) -> Result<()> {
     }
     let path = env_path();
     std::fs::create_dir_all(crate::config::dir())?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    // mode() only applies to new files.
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    writeln!(f, "{ACCESS_VAR}={access}\n{SECRET_VAR}={secret}")?;
+    write_key_file(&path, access, secret)?;
     // Never the keys themselves.
     info!("log upload key written to {}", path.display());
     println!(
@@ -301,11 +346,6 @@ async fn user_journal(cursor: Option<&str>) -> Result<(String, Option<String>)> 
             crate::update::UNIT,
             "-u",
             crate::kdebuild::BUILD_UNIT,
-            // TRANSITIONAL: pre-rename unit names (remove with src/bin/wsconnect.rs).
-            "-u",
-            "wsconnect",
-            "-u",
-            "wsconnect-update",
             "-u",
             "app-org.kde.kdeconnect.daemon@*",
         ],
@@ -741,15 +781,45 @@ mod tests {
     #[test]
     fn parses_env() {
         let c = parse_env(
-            "# key\nexport WSCONNECT_LOGS_ACCESS_KEY=\"ak\"\nWSCONNECT_LOGS_SECRET_KEY=s/k+\n",
+            "# key\nexport WORKSTATION_CONNECT_LOGS_ACCESS_KEY=\"ak\"\nWORKSTATION_CONNECT_LOGS_SECRET_KEY=s/k+\n",
         )
         .unwrap();
         assert_eq!((c.access.as_str(), c.secret.as_str()), ("ak", "s/k+"));
-        assert_eq!(parse_env("WSCONNECT_LOGS_ACCESS_KEY=ak\n"), None);
+        assert_eq!(parse_env("WORKSTATION_CONNECT_LOGS_ACCESS_KEY=ak\n"), None);
         assert_eq!(
-            parse_env("WSCONNECT_LOGS_ACCESS_KEY=\nWSCONNECT_LOGS_SECRET_KEY=x"),
+            parse_env(
+                "WORKSTATION_CONNECT_LOGS_ACCESS_KEY=\nWORKSTATION_CONNECT_LOGS_SECRET_KEY=x"
+            ),
             None
         );
+    }
+
+    #[test]
+    fn renames_old_key_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wsc-logs-key-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logs.env");
+        assert!(!migrate_key_file(&path).unwrap());
+
+        std::fs::write(&path, "WSCONNECT_LOGS_ACCESS_KEY=ak\n").unwrap();
+        assert!(migrate_key_file(&path).is_err());
+        assert!(path.exists());
+
+        std::fs::write(
+            &path,
+            "WSCONNECT_LOGS_ACCESS_KEY=ak\nWSCONNECT_LOGS_SECRET_KEY=s/k+\n",
+        )
+        .unwrap();
+        assert!(migrate_key_file(&path).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!has_old_key_names(&text));
+        let c = parse_env(&text).unwrap();
+        assert_eq!((c.access.as_str(), c.secret.as_str()), ("ak", "s/k+"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!migrate_key_file(&path).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

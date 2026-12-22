@@ -17,22 +17,22 @@ use tracing::{debug, error, info, trace, warn};
 
 pub mod push;
 
-pub const COMMIT: &str = env!("WSCONNECT_COMMIT");
+pub const COMMIT: &str = env!("WORKSTATION_CONNECT_COMMIT");
 /// User-facing version "v<n>" (see build.rs), "unknown" without git history.
-pub const VERSION: &str = env!("WSCONNECT_VERSION");
+pub const VERSION: &str = env!("WORKSTATION_CONNECT_VERSION");
 /// For diagnostics (selftest, log uploads): "v<n> (<short commit>)".
 pub const VERSION_LONG: &str = concat!(
-    env!("WSCONNECT_VERSION"),
+    env!("WORKSTATION_CONNECT_VERSION"),
     " (",
-    env!("WSCONNECT_COMMIT_SHORT"),
+    env!("WORKSTATION_CONNECT_COMMIT_SHORT"),
     ")"
 );
-pub const USER_AGENT: &str = concat!("workstation-connect/", env!("WSCONNECT_VERSION"));
+pub const USER_AGENT: &str = concat!("workstation-connect/", env!("WORKSTATION_CONNECT_VERSION"));
 
 /// TRANSITIONAL (Nov 2026, versioning): updaters before v1 run this binary's `--version` right
 /// after installing it and require "(<short commit>)" in it, else the update fails and the daemon
-/// isn't restarted. So `--version` keeps the commit when the parent is `workstation-connect update`
-/// (or the pre-rename `wsconnect update`). Remove once every laptop runs >= v1.
+/// isn't restarted. So `--version` keeps the commit when the parent is `workstation-connect update`.
+/// Remove once every laptop runs >= v1.
 pub fn called_by_updater() -> bool {
     let ppid = std::os::unix::process::parent_id();
     let Ok(cmdline) = std::fs::read(format!("/proc/{ppid}/cmdline")) else {
@@ -41,7 +41,7 @@ pub fn called_by_updater() -> bool {
     let mut args = cmdline.split(|&b| b == 0);
     let exe = args.next().unwrap_or_default();
     let name = exe.rsplit(|&b| b == b'/').next().unwrap_or_default();
-    matches!(name, b"workstation-connect" | b"wsconnect") && args.next() == Some(b"update")
+    name == b"workstation-connect" && args.next() == Some(b"update")
 }
 
 const REPO: &str = "Rutger505/workstation-connect";
@@ -761,33 +761,29 @@ async fn install() -> Result<()> {
         .context("run workstation-connect")?;
     let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
     println!("installed {version}");
-    // TRANSITIONAL: "wsconnect" = pre-rename unit, in case its migration hasn't happened
-    // (remove with src/bin/wsconnect.rs).
-    for unit in ["workstation-connect", "wsconnect"] {
-        let active = match Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", unit])
+    let unit = "workstation-connect";
+    let active = match Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", unit])
+        .status()
+        .await
+    {
+        Ok(s) => s.success(),
+        Err(e) => {
+            warn!("systemctl --user is-active {unit}: {e}: not restarting it");
+            false
+        }
+    };
+    debug!(unit, active, "update: daemon state");
+    if active {
+        let status = Command::new("systemctl")
+            .args(["--user", "restart", unit])
             .status()
             .await
-        {
-            Ok(s) => s.success(),
-            Err(e) => {
-                warn!("systemctl --user is-active {unit}: {e}: not restarting it");
-                false
-            }
-        };
-        debug!(unit, active, "update: daemon state");
-        if active {
-            let status = Command::new("systemctl")
-                .args(["--user", "restart", unit])
-                .status()
-                .await
-                .context("start systemctl")?;
-            if !status.success() {
-                bail!("systemctl --user restart {unit}: {status}");
-            }
-            println!("daemon restarted");
-            break;
+            .context("start systemctl")?;
+        if !status.success() {
+            bail!("systemctl --user restart {unit}: {status}");
         }
+        println!("daemon restarted");
     }
     println!("workstation-connect updated");
     Ok(())

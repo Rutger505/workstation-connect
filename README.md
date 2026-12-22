@@ -210,8 +210,8 @@ answer, else reconnect (every 1 s for 20 s, then 2/5/10/30/60 s backoff).
 **Log upload** (private S3 bucket `wsconnect-logs` on `https://cdn.rutgerpronk.com`, SeaweedFS,
 path-style, SigV4, region us-east-1): `workstation-connect logs-key <access> <secret>` writes the write-only
 key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; lines
-`WSCONNECT_LOGS_ACCESS_KEY=…`, `WSCONNECT_LOGS_SECRET_KEY=…`), used from the next upload on, no
-restart. No file: upload off (one info line).
+`WORKSTATION_CONNECT_LOGS_ACCESS_KEY=…`, `WORKSTATION_CONNECT_LOGS_SECRET_KEY=…`; the old
+`WSCONNECT_LOGS_*` names are rewritten at daemon start), used from the next upload on, no restart. No file: upload off (one info line).
 - Object: `laptop/<hostname>/<YYYY-MM-DD>/<HHMMSS>-<reason>.log` (UTC), text/plain. Header (host,
   version, kernel, reason, time), then the user journal of `workstation-connect`, `workstation-connect-update`,
   `workstation-connect-kdeconnect-build` and
@@ -337,14 +337,8 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   history (shallow clone): `unknown`, and an unknown commit means no update check. Selftest and
   log uploads add the short commit: `v3 (abc1234)`. Updaters before v1 need the commit in
   `--version` (TRANSITIONAL: printed when the parent is `workstation-connect update`).
-- Rename `wsconnect` → `workstation-connect` (TRANSITIONAL): the package also installs a `wsconnect`
-  shim (`laptop/src/bin/wsconnect.rs`) that execs `workstation-connect`, so old updaters and
-  `wsconnect.service` still work. At daemon start `laptop/src/migrate.rs` moves
-  `~/.local/state/wsconnect`, drops `~/.cache/wsconnect`, installs + enables
-  `workstation-connect.service`, removes `wsconnect.service` (handing over when running in it),
-  switches the omarchy bar entry `rutger.wsconnect` → `rutger.workstation-connect` and then deletes
-  the shim. Remove shim, migration and the old unit names once the laptop runs
-  `workstation-connect.service`.
+- `daemon` start keeps the user unit equal to the shipped `dist/workstation-connect.service` (`laptop/src/unit.rs`):
+  written when missing or outdated, enabled only when it was missing.
 
 ## Build
 

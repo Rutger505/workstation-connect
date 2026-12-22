@@ -10,7 +10,6 @@ mod kdebuild;
 mod logging;
 mod logic;
 mod logs;
-mod migrate;
 mod net;
 mod phone;
 mod proto;
@@ -21,12 +20,13 @@ mod sdp;
 mod selftest;
 mod sigv4;
 mod tailscale;
+mod unit;
 mod unpair;
 mod update;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 /// Laptop side of workstation-connect: phone internet on demand over Bluetooth.
 #[derive(Parser)]
@@ -203,11 +203,8 @@ async fn run() -> Result<()> {
             logging::Kind::Daemon,
             cfg.as_ref().ok().and_then(|c| c.log_level.as_deref()),
         );
-        if let migrate::Outcome::HandedOff = migrate::run() {
-            // Conflicts= stops this unit any moment now; keep running if it somehow doesn't.
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            warn!("migrate: still running in the old unit after the handoff");
-        }
+        unit::sync();
+        logs::migrate_key_names();
         let res = match cfg {
             Ok(cfg) => daemon::run(cfg, &filter).await,
             Err(e) => Err(e),

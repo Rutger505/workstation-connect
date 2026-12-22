@@ -1,8 +1,8 @@
-//! Embeds the build's git commit as WSCONNECT_COMMIT(_SHORT) for the update check, and the
-//! user-facing version WSCONNECT_VERSION = "v<n>", n = first-parent commits since
+//! Embeds the build's git commit as WORKSTATION_CONNECT_COMMIT(_SHORT) for the update check, and the
+//! user-facing version WORKSTATION_CONNECT_VERSION = "v<n>", n = first-parent commits since
 //! [`VERSION_BASE`] that touch laptop/. Builds run in a real git repo (the updater's full clone,
 //! cargo's git checkout). No git, no commit or base missing (shallow clone): "unknown", the update
-//! check is skipped then. Override with env WSCONNECT_COMMIT / WSCONNECT_VERSION.
+//! check is skipped then. Override with env WORKSTATION_CONNECT_COMMIT / WORKSTATION_CONNECT_VERSION.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,8 +44,8 @@ fn count_since_base(dir: &Path) -> Option<u32> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=WSCONNECT_COMMIT");
-    println!("cargo:rerun-if-env-changed=WSCONNECT_VERSION");
+    println!("cargo:rerun-if-env-changed=WORKSTATION_CONNECT_COMMIT");
+    println!("cargo:rerun-if-env-changed=WORKSTATION_CONNECT_VERSION");
     let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
 
     // Rebuild when HEAD moves: HEAD itself, the branch it points at, packed refs.
@@ -67,7 +67,7 @@ fn main() {
         }
     }
 
-    let commit = std::env::var("WSCONNECT_COMMIT")
+    let commit = std::env::var("WORKSTATION_CONNECT_COMMIT")
         .ok()
         .or_else(|| git(&dir, &["rev-parse", "HEAD"]))
         .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -78,13 +78,13 @@ fn main() {
     } else {
         commit[..7].to_string()
     };
-    println!("cargo:rustc-env=WSCONNECT_COMMIT={commit}");
-    println!("cargo:rustc-env=WSCONNECT_COMMIT_SHORT={short}");
+    println!("cargo:rustc-env=WORKSTATION_CONNECT_COMMIT={commit}");
+    println!("cargo:rustc-env=WORKSTATION_CONNECT_COMMIT_SHORT={short}");
 
-    let version = std::env::var("WSCONNECT_VERSION")
+    let version = std::env::var("WORKSTATION_CONNECT_VERSION")
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| count_since_base(&dir).map(|n| format!("v{n}")))
         .unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=WSCONNECT_VERSION={version}");
+    println!("cargo:rustc-env=WORKSTATION_CONNECT_VERSION={version}");
 }
