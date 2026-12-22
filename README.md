@@ -47,7 +47,7 @@ known while the Bluetooth link is up): `phone_paused` true, the kept phone addre
 devices) is dead; waybar text gets `󰀦`, class adds `tailscale-paused`, tooltip + menu info line say
 "KDE Connect over Tailscale is down: Tailscale is paused on the phone …", selftest e. fails with it.
 
-Protocol v9 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
+Protocol v10 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
 service UUID `6f2b0010-3c1d-4e8a-9f41-7a5d2c9e0b10`, SDP name "Workstation Connect", channel via SDP
 (laptop does its own SDP lookup, cached until a connect fails; not BlueZ ConnectProfile, which
 browses a device once per bluetoothd run and then misses a service added later).
@@ -72,8 +72,10 @@ link up while awake, reconnecting when it drops. Several laptops may be connecte
   (`AA:BB:CC:DD:EE:FF` → `0xAA … 0xFF`). The phone disconnects that Bluetooth device (a speaker it
   holds) through its Shizuku helper, waits up to 4 s for it to drop and answers with a Bluetooth
   release reply (below). Used by `bluetooth-release` before the laptop connects the device itself.
+- Laptop → phone, `9` Bluetooth release reply (v10, only as answer to frame `131`): `[3, 9, req, status]`,
+  status 0 released, 2 failed (reason in the laptop's log), 3 the device isn't connected to the laptop.
 - Phone → laptop, state (>= 4 bytes, extra ignored): `[flags, battery %, signal 0-4|255, version,
-  tailscale a, b, c, d]` (version 9), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
+  tailscale a, b, c, d]` (version 10), flags: 1 Shizuku ready, 4 hotspot on, 8 wanted, 16 last
   command failed, 32 Tailscale app paused (v7: Extreme Battery Saver; its VPN keeps a dead address,
   so the address is sent as `0.0.0.0`) (2 retired). Tailscale: the phone's Tailscale IPv4 (its VPN
   network only, never the carrier's CGNAT 100.64/10 address on mobile data), `0.0.0.0`
@@ -90,6 +92,9 @@ link up while awake, reconnecting when it drops. Several laptops may be connecte
   `130` Bluetooth release reply (v9): `[130, req, status]`, status 0 released, 1 no Shizuku helper,
   2 failed, followed by a UTF-8 reason (≤ 200 bytes; parsed lossily), 3 the device isn't connected
   to the phone; other statuses = unknown (newer phone).
+  `131` Bluetooth release request (v10): `[131, req, a, b, c, d, e, f]`, MAC in written order. The phone
+  tries to connect a Bluetooth audio device and it doesn't come up, so every connected laptop is asked
+  to disconnect it (BlueZ `Disconnect`) and answers with command `9`; then the phone connects it.
 
 **Screen session wire format** v1 (laptop `screenwire.rs`, app `ScreenWire.kt`): the laptop connects
 to `addr:port` from the screen reply over plain TCP (tries all addrs + the phone's Tailscale IP in

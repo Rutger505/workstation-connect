@@ -1,17 +1,65 @@
 //! `workstation-connect bluetooth-release <MAC>`: asks the phone (via the daemon's link) to drop a
 //! Bluetooth device, so the laptop can connect it next. Callers run it before every connect.
+//! [`for_phone`] is the other way around: the phone asks the laptop to drop one.
 
+use crate::phone::{Phone, call};
+use crate::proto::{BtReleaseRequest, Cmd, LaptopRelease};
 use anyhow::{Result, anyhow, bail};
+use bluer::{Address, ErrorKind};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// The daemon waits up to 6 s for the phone's reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Writing the answer to the phone, which waits up to 8 s for it.
+const REPLY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Released {
     Released,
     NotConnected,
+}
+
+/// Disconnects the device the phone wants and answers, so the phone can connect it.
+pub async fn for_phone(phone: Phone, r: BtReleaseRequest) {
+    let mac = Address(r.mac);
+    let t = Instant::now();
+    let outcome = disconnect(mac).await.unwrap_or_else(|e| {
+        warn!(%mac, req = r.req, "bluetooth release for the phone: {e:#}");
+        LaptopRelease::Failed
+    });
+    info!(%mac, req = r.req, ?outcome, ms = t.elapsed().as_millis() as u64, "bluetooth release for the phone");
+    let reply = Cmd::BluetoothReleaseReply {
+        req: r.req,
+        outcome,
+    };
+    if let Err(e) = phone.send(reply, REPLY).await {
+        warn!(%mac, req = r.req, "bluetooth release: answering the phone: {e:#}");
+    }
+}
+
+/// On every adapter: the device may hang on another one than the default. BlueZ doesn't reconnect
+/// a device it was told to disconnect.
+async fn disconnect(mac: Address) -> Result<LaptopRelease> {
+    let session = call("open session", bluer::Session::new()).await?;
+    let mut outcome = LaptopRelease::NotConnected;
+    for name in call("list adapters", session.adapter_names()).await? {
+        let device = session.adapter(&name)?.device(mac)?;
+        let connected = call("connected?", async {
+            match device.is_connected().await {
+                Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
+                r => r,
+            }
+        })
+        .await?;
+        debug!(%mac, adapter = name, connected, "bluetooth release for the phone");
+        if connected {
+            call("disconnect", device.disconnect()).await?;
+            outcome = LaptopRelease::Released;
+        }
+    }
+    Ok(outcome)
 }
 
 /// `AA:BB:CC:DD:EE:FF` (any case) → bytes in written order.

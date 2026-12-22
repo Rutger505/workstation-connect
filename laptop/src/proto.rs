@@ -7,6 +7,7 @@
 //! byte with bit 128 set (never a state flag).
 //! v9: Bluetooth release ([`Cmd::BluetoothRelease`] → typed frame [`BtReleaseReply`]): the phone
 //! disconnects a Bluetooth device (speaker) so the laptop can connect it.
+//! v10: the other way around ([`BtReleaseRequest`] → [`Cmd::BluetoothReleaseReply`]).
 
 use serde::Serialize;
 use std::net::Ipv4Addr;
@@ -39,6 +40,20 @@ pub enum Cmd {
         req: u8,
         mac: [u8; 6],
     },
+    /// Answer to the phone's [`BtReleaseRequest`], echoing its `req`.
+    BluetoothReleaseReply {
+        req: u8,
+        outcome: LaptopRelease,
+    },
+}
+
+/// What came of disconnecting a device on the laptop; status byte as in [`BtReleaseOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaptopRelease {
+    Released = 0,
+    /// Reason in the laptop's log.
+    Failed = 2,
+    NotConnected = 3,
 }
 
 impl Cmd {
@@ -51,6 +66,7 @@ impl Cmd {
             Cmd::TailscaleAddr(_) => 6,
             Cmd::ScreenSession(_) => 7,
             Cmd::BluetoothRelease { .. } => 8,
+            Cmd::BluetoothReleaseReply { .. } => 9,
         }
     }
 
@@ -63,6 +79,9 @@ impl Cmd {
             Cmd::BluetoothRelease { req, mac } => {
                 payload.push(req);
                 payload.extend_from_slice(&mac);
+            }
+            Cmd::BluetoothReleaseReply { req, outcome } => {
+                payload.extend_from_slice(&[req, outcome as u8]);
             }
             Cmd::Off | Cmd::On | Cmd::NetChanged | Cmd::Ping => {}
         }
@@ -92,6 +111,7 @@ const FLAG_TAILSCALE_PAUSED: u8 = 32;
 const TYPED: u8 = 128;
 const TYPE_SCREEN_REPLY: u8 = 1;
 const TYPE_BT_RELEASE_REPLY: u8 = 2;
+const TYPE_BT_RELEASE_REQUEST: u8 = 3;
 /// Longest failure reason the phone sends in a [`BtReleaseReply`].
 const BT_RELEASE_REASON_MAX: usize = 200;
 
@@ -147,6 +167,7 @@ pub enum Frame {
     State(PhoneState),
     ScreenReply(ScreenReply),
     BtReleaseReply(BtReleaseReply),
+    BtReleaseRequest(BtReleaseRequest),
     /// Typed frame of a type this laptop doesn't know (newer phone): ignored.
     UnknownTyped(u8),
 }
@@ -161,6 +182,9 @@ impl Frame {
         match first & !TYPED {
             TYPE_SCREEN_REPLY => ScreenReply::parse(&b[1..]).map(Frame::ScreenReply),
             TYPE_BT_RELEASE_REPLY => BtReleaseReply::parse(&b[1..]).map(Frame::BtReleaseReply),
+            TYPE_BT_RELEASE_REQUEST => {
+                BtReleaseRequest::parse(&b[1..]).map(Frame::BtReleaseRequest)
+            }
             t => Some(Frame::UnknownTyped(t)),
         }
     }
@@ -289,6 +313,24 @@ impl BtReleaseReply {
             s => BtReleaseOutcome::Unknown(s),
         };
         Some(Self { req, outcome })
+    }
+}
+
+/// The phone wants to connect a Bluetooth device this laptop may hold: `[131, req, mac (6)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BtReleaseRequest {
+    /// Echoed in [`Cmd::BluetoothReleaseReply`].
+    pub req: u8,
+    /// Written order.
+    pub mac: [u8; 6],
+}
+
+impl BtReleaseRequest {
+    /// `b` = the frame without its type byte. Extra bytes are ignored.
+    fn parse(b: &[u8]) -> Option<Self> {
+        let (&req, rest) = b.split_first()?;
+        let mac = *rest.first_chunk::<6>()?;
+        Some(Self { req, mac })
     }
 }
 
@@ -483,6 +525,27 @@ mod tests {
         // Truncated.
         assert_eq!(Frame::parse(&[130, 1]), None);
         assert_eq!(Frame::parse(&[130]), None);
+    }
+
+    #[test]
+    fn parses_bt_release_request() {
+        let want = BtReleaseRequest {
+            req: 7,
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        };
+        let f = [131, 7, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 1];
+        assert_eq!(Frame::parse(&f), Some(Frame::BtReleaseRequest(want)));
+        assert_eq!(Frame::parse(&f[..8]), Some(Frame::BtReleaseRequest(want)));
+        assert_eq!(Frame::parse(&f[..7]), None);
+        assert_eq!(Frame::parse(&[131]), None);
+    }
+
+    #[test]
+    fn encodes_bt_release_reply() {
+        let frame = |outcome| Cmd::BluetoothReleaseReply { req: 7, outcome }.frame();
+        assert_eq!(frame(LaptopRelease::Released), [3, 9, 7, 0]);
+        assert_eq!(frame(LaptopRelease::Failed), [3, 9, 7, 2]);
+        assert_eq!(frame(LaptopRelease::NotConnected), [3, 9, 7, 3]);
     }
 
     #[test]
