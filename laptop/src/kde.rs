@@ -10,6 +10,9 @@ use zbus::{Connection, Proxy};
 
 const DEST: &str = "org.kde.kdeconnect";
 const ROOT: &str = "/modules/kdeconnect";
+/// kdeconnectd is a Qt GUI app: without a display it aborts (core dump). Same target as its unit's
+/// `Requisite=`, which also covers starts that don't come from us.
+const SESSION_TARGET: &str = "graphical-session.target";
 /// Every kdeconnectd call (zbus never times out by itself; kdeconnectd can hang for days with its
 /// name still on the bus). Generous: `mountAndWait` waits for the phone.
 const CALL: Duration = Duration::from_secs(30);
@@ -40,10 +43,31 @@ pub const PATCH_HINT: &str = "run `workstation-connect kdeconnect build` \
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
     Ok,
-    /// Name not on the session bus: not started yet; D-Bus activation starts it on first use.
+    /// Name not on the session bus: not started yet; D-Bus activation starts it on first use
+    /// (within a graphical session, see [`NoSession`]).
     NotRunning,
     /// On the bus but no answer within [`PROBE_TIMEOUT`].
     Hung,
+}
+
+/// kdeconnectd isn't running and can't start: no graphical session (text console, before login).
+/// A normal state, not a failure; its unit starts with the session.
+#[derive(Debug)]
+pub struct NoSession;
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no graphical session ({SESSION_TARGET} not active), kdeconnectd starts with it"
+        )
+    }
+}
+
+impl std::error::Error for NoSession {}
+
+pub fn no_session(e: &anyhow::Error) -> bool {
+    e.is::<NoSession>()
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -109,15 +133,7 @@ impl Kde {
     /// failed (bus trouble, error reply), not a verdict on kdeconnectd.
     pub async fn health(&self) -> Result<Health> {
         let t = std::time::Instant::now();
-        let bus = zbus::fdo::DBusProxy::new(&self.conn)
-            .await
-            .context("dbus proxy")?;
-        let name = zbus::names::BusName::try_from(DEST).expect("valid bus name");
-        let owned = tokio::time::timeout(PROBE_TIMEOUT, bus.name_has_owner(name))
-            .await
-            .context("dbus NameHasOwner: no answer from the bus")?
-            .context("dbus NameHasOwner")?;
-        if !owned {
+        if !self.on_bus().await? {
             debug!("kde connect: health: kdeconnectd not on the bus");
             return Ok(Health::NotRunning);
         }
@@ -142,7 +158,59 @@ impl Kde {
         }
     }
 
+    async fn on_bus(&self) -> Result<bool> {
+        let bus = zbus::fdo::DBusProxy::new(&self.conn)
+            .await
+            .context("dbus proxy")?;
+        let name = zbus::names::BusName::try_from(DEST).expect("valid bus name");
+        tokio::time::timeout(PROBE_TIMEOUT, bus.name_has_owner(name))
+            .await
+            .context("dbus NameHasOwner: no answer from the bus")?
+            .context("dbus NameHasOwner")
+    }
+
+    async fn session_target_state(&self) -> Result<String> {
+        const SYSTEMD: &str = "org.freedesktop.systemd1";
+        let manager = Proxy::new(
+            &self.conn,
+            SYSTEMD,
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        )
+        .await?;
+        let path: zbus::zvariant::OwnedObjectPath =
+            manager.call("LoadUnit", &(SESSION_TARGET,)).await?;
+        let unit = zbus::proxy::Builder::<Proxy<'static>>::new(&self.conn)
+            .destination(SYSTEMD)?
+            .path(path)?
+            .interface("org.freedesktop.systemd1.Unit")?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await?;
+        Ok(unit.get_property("ActiveState").await?)
+    }
+
+    /// Every call to kdeconnectd D-Bus-activates it when it isn't running: [`NoSession`] instead
+    /// when that start is bound to fail.
+    async fn ensure_startable(&self) -> Result<()> {
+        if self.on_bus().await? {
+            return Ok(());
+        }
+        match self.session_target_state().await {
+            Ok(state) if state == "active" => Ok(()),
+            Ok(state) => {
+                trace!(%state, "kde connect: kdeconnectd not running, {SESSION_TARGET} not active");
+                Err(NoSession.into())
+            }
+            Err(e) => {
+                debug!("kde connect: {SESSION_TARGET} state unknown: {e:#}, calling kdeconnectd anyway");
+                Ok(())
+            }
+        }
+    }
+
     async fn proxy(&self, path: String, iface: &'static str) -> Result<Proxy<'static>> {
+        self.ensure_startable().await?;
         Ok(Proxy::new(&self.conn, DEST, path, iface).await?)
     }
 
@@ -513,6 +581,7 @@ impl Kde {
 impl Kde {
     /// Uncached: kdeconnectd (Qt) doesn't emit PropertiesChanged, a cached value goes stale.
     async fn daemon_uncached(&self) -> Result<Proxy<'static>> {
+        self.ensure_startable().await?;
         Ok(zbus::proxy::Builder::<Proxy<'static>>::new(&self.conn)
             .destination(DEST)?
             .path(ROOT)?

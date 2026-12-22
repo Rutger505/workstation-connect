@@ -115,7 +115,8 @@ struct Ctx {
     uploader: Uploader,
     /// To the update watch loop: check now (ctl `check`).
     check_now: tokio::sync::mpsc::Sender<crate::update::CheckRequest>,
-    /// A KDE Connect call timed out: kdeconnectd watchdog probes early.
+    /// A KDE Connect call timed out or the graphical session came up: kdeconnectd watchdog probes
+    /// early.
     kde_poke: tokio::sync::Notify,
     /// Phone's KDE Connect device has a LAN link (None: unknown), from `kde_watch`.
     kde_lan: watch::Sender<Option<bool>>,
@@ -805,8 +806,20 @@ async fn kde_watch(ctx: Arc<Ctx>) {
     let mut kde = None;
     let mut last: Option<DeviceInfo> = None;
     let mut last_err: Option<String> = None;
+    let mut waiting = false;
     loop {
-        match kde_info(&mut kde, want.as_deref()).await {
+        let result = kde_info(&mut kde, want.as_deref()).await;
+        let was_waiting = waiting;
+        waiting = result.as_ref().is_err_and(crate::kde::no_session);
+        if was_waiting && !waiting {
+            info!("kde connect: graphical session is up");
+            ctx.kde_poke.notify_one();
+            // A pause during the wait never reached kdeconnectd.
+            if *ctx.paused.borrow() {
+                tokio::spawn(kde_pause_sync(ctx.clone()));
+            }
+        }
+        match result {
             Ok(info) => {
                 for line in crate::kde::describe_change(last.as_ref(), &info) {
                     info!("{line}");
@@ -824,7 +837,11 @@ async fn kde_watch(ctx: Arc<Ctx>) {
                 }
                 let e = format!("{e:#}");
                 if last_err.as_ref() != Some(&e) {
-                    warn!("kde connect: {e}");
+                    if waiting {
+                        info!("kde connect: waiting: {e}");
+                    } else {
+                        warn!("kde connect: {e}");
+                    }
                     last_err = Some(e);
                 }
                 last = None;
@@ -832,6 +849,25 @@ async fn kde_watch(ctx: Arc<Ctx>) {
             }
         }
         sleep(Duration::from_secs(15)).await;
+    }
+}
+
+/// Applies the latest pause state to kdeconnectd's link providers.
+async fn kde_pause_sync(ctx: Arc<Ctx>) {
+    let _providers = crate::kde::PROVIDER_LOCK.lock().await;
+    // Latest pause state, not the request's: a quick pause → resume must end resumed.
+    let on = *ctx.paused.borrow();
+    match crate::kde::pause_sync(on).await {
+        Ok(()) => {}
+        Err(e) if crate::kde::no_session(&e) => {
+            info!("kde connect pause={on}: applied once kdeconnectd runs: {e}");
+        }
+        Err(e) => {
+            warn!("kde connect pause={on}: {e:#}");
+            if crate::kde::timed_out(&e) {
+                ctx.kde_poke.notify_one();
+            }
+        }
     }
 }
 
@@ -929,7 +965,7 @@ async fn kde_watchdog(ctx: Arc<Ctx>) {
                 if !KdeWatchdog::early_probe_ok(probed_at, now) {
                     sleep(logic::KDE_PROBE_MIN_GAP - (now - probed_at)).await;
                 }
-            } => debug!("kde watchdog: early probe (a KDE Connect call timed out)"),
+            } => debug!("kde watchdog: early probe (call timed out or session came up)"),
         }
     }
 }
@@ -1361,9 +1397,14 @@ async fn tailscale_watch(ctx: Arc<Ctx>) {
             if crate::kde::timed_out(&e) {
                 ctx.kde_poke.notify_one();
             }
+            let waiting = crate::kde::no_session(&e);
             let e = format!("{e:#}");
             if ts.kde_err.as_ref() != Some(&e) {
-                warn!("tailscale: kde connect: {e}");
+                if waiting {
+                    debug!("tailscale: kde connect: waiting: {e}");
+                } else {
+                    warn!("tailscale: kde connect: {e}");
+                }
                 ts.kde_err = Some(e);
             }
         } else {
@@ -1809,18 +1850,7 @@ async fn client(ctx: Arc<Ctx>, stream: UnixStream) -> Result<()> {
                 });
             }
         }
-        let c = ctx.clone();
-        tokio::spawn(async move {
-            let _providers = crate::kde::PROVIDER_LOCK.lock().await;
-            // Latest pause state, not this request's: a quick pause → resume must end resumed.
-            let on = *c.paused.borrow();
-            if let Err(e) = crate::kde::pause_sync(on).await {
-                warn!("kde connect pause={on}: {e:#}");
-                if crate::kde::timed_out(&e) {
-                    c.kde_poke.notify_one();
-                }
-            }
-        });
+        tokio::spawn(kde_pause_sync(ctx.clone()));
         info!("paused: {on}");
     };
     match line.trim() {

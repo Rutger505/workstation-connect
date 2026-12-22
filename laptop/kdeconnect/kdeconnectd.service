@@ -7,10 +7,13 @@
 # PartOf workstation-connect.service: its stop/restart (also auto-update) takes kdeconnectd along;
 # started again by D-Bus activation once the daemon calls it. No Wants= the other way: at login
 # workstation-connect runs before the graphical session, kdeconnectd needs its environment.
+# Requisite: a GUI app, it aborts without a display. A D-Bus activation outside a graphical session is
+# refused instead of crash-looping; the session itself starts it (WantedBy).
 [Unit]
 Description=KDE Connect daemon (workstation-connect build)
 PartOf=graphical-session.target
 PartOf=workstation-connect.service
+Requisite=graphical-session.target
 After=graphical-session.target
 
 [Service]
