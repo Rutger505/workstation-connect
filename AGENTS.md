@@ -17,7 +17,6 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 ```
 
 - `cargo fmt` is fine (code is rustfmt-formatted, a few hunks of drift in `screen*.rs`/`update.rs`): keep unrelated reformatting out of commits.
-- On the rocky VM, cargo runs go through `buildq run -- <cmd>`.
 
 ## Map (`laptop/src/`)
 
