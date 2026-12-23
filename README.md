@@ -212,6 +212,8 @@ After an update the running `workstation-connect waybar` re-execs the new binary
 daemon restart ends its watch: new bar output without restarting the bar.
 kdeconnectd hung (watchdog, below): text gets `󰄢`, class adds `kde-hung`, tooltip + menu info line
 say so.
+Phone on Bluetooth but KDE Connect not connected for 30 s (not while paused, activating or in a selftest):
+text gets `󰀦`, class adds `kde-disconnected`, tooltip says so.
 Phone not paired over classic Bluetooth (or bond lost): text gets `󰀦`, class `not-paired`; pair it
 in the Bluetooth menu. Phone paged fine but its RFCOMM service didn't answer 3 tries in a row (app
 not running / no Bluetooth permission): `󰀦`, class `service-missing`.
