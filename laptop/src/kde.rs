@@ -3,6 +3,7 @@
 //! API: kdeconnect-kde core/daemon.h, core/device.h, plugins/*/…plugin.h (Q_SCRIPTABLE / Q_PROPERTY).
 
 use anyhow::{Context, Result, bail};
+use futures::{Stream, StreamExt};
 use serde::Serialize;
 use std::time::Duration;
 use tracing::{debug, info, trace, warn};
@@ -331,6 +332,36 @@ impl Kde {
         }
     }
 
+    /// Yields whenever something [`Self::phone`] reports may have changed, incl. kdeconnectd (re)starting.
+    pub async fn phone_changes(&self) -> Result<impl Stream<Item = ()> + Unpin + use<>> {
+        let signals = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(DEST)?
+            .path_namespace(ROOT)?
+            .build();
+        let owner = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")?
+            .interface("org.freedesktop.DBus")?
+            .member("NameOwnerChanged")?
+            .arg(0, DEST)?
+            .build();
+        let signals = zbus::MessageStream::for_match_rule(signals, &self.conn, None)
+            .await
+            .context("watch kdeconnectd signals")?;
+        let owner = zbus::MessageStream::for_match_rule(owner, &self.conn, None)
+            .await
+            .context("watch kdeconnectd's bus name")?;
+        Ok(futures::stream::select(signals, owner).filter_map(|msg| {
+            let relevant = msg.is_ok_and(|m| {
+                m.header()
+                    .member()
+                    .is_some_and(|name| changes_phone(name.as_str()))
+            });
+            std::future::ready(relevant.then_some(()))
+        }))
+    }
+
     /// Like [`Self::find_phone`], but None instead of an error when no such device is paired.
     pub async fn paired_phone(&self, want: Option<&str>) -> Result<Option<String>> {
         let ids = self.paired().await?;
@@ -364,7 +395,7 @@ impl Kde {
         let (mut battery, mut charging, mut network, mut signal) = (None, false, None, None);
         if reachable {
             // Plugin objects only exist while the plugin is loaded: missing = unknown, not an error.
-            // Polled every few seconds (waybar): trace only.
+            // Read on every change (waybar): trace only.
             match self
                 .device(id, Some("battery"), "org.kde.kdeconnect.device.battery")
                 .await
@@ -638,6 +669,25 @@ pub async fn daemon_exe(kde: &Kde) -> Result<Option<std::path::PathBuf>> {
         .with_context(|| format!("/proc/{pid}/exe"))?;
     debug!(pid, exe = %exe.display(), "kde connect: bus name owner");
     Ok(Some(exe))
+}
+
+/// Signals after which [`Kde::phone`] or [`Kde::find_phone`] can answer differently. The rest
+/// (notifications, conversations, media) is frequent and irrelevant.
+fn changes_phone(signal: &str) -> bool {
+    matches!(
+        signal,
+        "refreshed"
+            | "reachableChanged"
+            | "nameChanged"
+            | "typeChanged"
+            | "pairStateChanged"
+            | "pluginsChanged"
+            | "deviceAdded"
+            | "deviceRemoved"
+            | "deviceVisibilityChanged"
+            | "deviceListChanged"
+            | "NameOwnerChanged"
+    )
 }
 
 /// A kdeconnectd call ran into the [`CALL`] timeout (kdeconnectd possibly hung).
@@ -1015,6 +1065,14 @@ pub fn file_url(path: &std::path::Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_phone_signals_refresh() {
+        assert!(changes_phone("refreshed"));
+        assert!(changes_phone("NameOwnerChanged"));
+        assert!(!changes_phone("notificationPosted"));
+        assert!(!changes_phone("conversationUpdated"));
+    }
 
     #[test]
     fn parses_providers() {
