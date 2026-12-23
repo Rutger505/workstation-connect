@@ -140,7 +140,9 @@ connection per scrcpy socket (index 0 video, 1 audio, 2 control, opened in that 
 **Laptop**
 ```
 sudo pacman -S wl-clipboard scrcpy android-tools zenity   # optional actions
-cargo install --git https://github.com/Rutger505/workstation-connect workstation-connect
+mkdir -p ~/.cargo/bin   # any dir on the user manager's PATH works
+curl -fL https://github.com/Rutger505/workstation-connect/releases/latest/download/workstation-connect -o ~/.cargo/bin/workstation-connect
+chmod +x ~/.cargo/bin/workstation-connect
 workstation-connect kdeconnect build   # engine: our patched kdeconnect, see "kdeconnect patch" (removes Arch's kdeconnect)
 mkdir -p ~/.config/workstation-connect ~/.config/systemd/user
 cp laptop/dist/config.example.toml ~/.config/workstation-connect/config.toml   # edit
@@ -194,11 +196,10 @@ Phone battery comes from the Bluetooth link when in reach, else from KDE Connect
 battery icons (charging set only when KDE Connect reports charging; the Bluetooth frame has no flag).
 CSS classes: `idle`, `nophone`, `offline`, `activating` (also during a selftest), `tethered`, `paused`, `down`
 (extra flag classes below, e.g. `tailscale-paused`: see How it works).
-Outdated install (GitHub main has newer `laptop/` commits): daemon checks right at start (failed checks
-retried after 5 s, doubling up to 5 min, until one succeeds: boot without DNS yet), then on every push to main
+Outdated install (a newer GitHub release than the installed `v<n>`): daemon checks right at start (failed checks
+retried after 5 s, doubling up to 5 min, until one succeeds: boot without DNS yet), then on every published release
 (GitHub webhook → ntfy.sh topic, streamed by the daemon; also on each stream (re)connect), every network reconnect,
-when the menu opens, and every 30 min as fallback, via `git ls-remote` (no API quota); the GitHub compare API only for a main sha it
-hasn't seen yet (60 requests/h per IP). Text gets `󰚰`, tooltip shows `installed → latest`, class
+when the menu opens, and every 30 min as fallback, by reading the latest release's `update.json` (no API quota). Text gets `󰚰`, tooltip shows `installed → latest`, class
 becomes `["<class>", "outdated"]`.
 - `auto_update = true` (default): installs at once, no click: `workstation-connect update` in the transient
   user unit `workstation-connect-update` (`systemd-run --user`, outside the daemon's cgroup, since the update
@@ -298,7 +299,7 @@ older than v9, Shizuku off, or the phone's failure reason; waits ≤ 6 s for the
 errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) and `commit` (its full build commit),
 `update` (only when outdated: `installed`, `latest`, `state` = `available | updating | failed`) and
 `update_check` (last finished check: `at` unix seconds, `outcome` = `up_to_date | outdated | failed`,
-`latest` short commit, `error`; null before the first check or with an unknown build commit),
+`latest` release version, `error`; null before the first check or with an unknown build commit),
 `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
 
 CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | bluetooth-release <MAC> | setup | unpair [--keep-bluetooth] | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
@@ -324,8 +325,8 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   them back on.
 - `menu`: workstation-menu/walker/fuzzel/wofi/rofi (dmenu mode), first found; override with `menu = [...]` in config.
   First line: installed version + update state from a fresh check (socket `check`, waits at most
-  3 s, usually under 1 s: `git ls-remote`, compare API only for a new main commit), e.g.
-  `workstation-connect v12 · up to date` / `· newer version on GitHub (abc1234)` / `· update check failed`
+  3 s, usually under 1 s), e.g.
+  `workstation-connect v12 · up to date` / `· newer version on GitHub (v13)` / `· update check failed`
   / `· daemon not running, update state unknown`. Picking it does nothing.
 - `screen`: scrcpy over wireless debugging (on anyway for Shizuku; Android keeps it on only while
   the phone is on Wi-Fi, not while it runs the hotspot). Finding the phone, first that works: ready
@@ -352,7 +353,13 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   log upload `action-fail` via the daemon.
 - `clip`: checks the clipboard type first (`wl-paste --list-types`, wl-clipboard; mime types only). Sends text; image/copied files/empty: not sent (phone can't receive files from the clipboard yet), warn with the mime type + notification. Type unreadable: sends anyway.
 - `browse`: mounts the phone over sftp (kdeconnectd) and opens it with xdg-open.
-- `update`: clones/fetches main into `~/.cache/workstation-connect/src`, `cargo install --path … --force --locked --target-dir ~/.cache/workstation-connect/target` (kept build cache: only changed crates recompile), checks the installed `--build-commit` (hidden flag) matches the fetched commit, then restarts the daemon if active. One at a time (lock `~/.cache/workstation-connect/update.lock`). Menu runs it
+- `update`: downloads the latest GitHub release (`update.json`: `version`, `commit`, `url`, `sha256`, `size`) next to
+  the `workstation-connect` on PATH, checks size + sha256, runs it (hidden `--build-commit` must be the release's
+  commit, which also proves it loads on this system), renames it into place, then restarts the daemon if active.
+  Anything wrong: the installed one stays. One at a time (lock `~/.cache/workstation-connect/update.lock`). Test
+  override: `WORKSTATION_CONNECT_UPDATE_URL` (manifest URL). Releases: `.github/workflows/release.yml` tests, builds
+  and publishes `v<n>` (binary for x86_64, glibc >= 2.39) for every push to main touching `laptop/`; a red build
+  publishes nothing. A local build with the same or a higher `v<n>` isn't auto-replaced, `update` does. Menu runs it
   via `xdg-terminal-exec`, else `$TERMINAL -e`. `--version` shows `v<n>`: first-parent commits
   touching `laptop/` since the base in `laptop/build.rs` (v1 = first one after it). Without git
   history (shallow clone): `unknown`, and an unknown commit means no update check. Selftest and

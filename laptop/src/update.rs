@@ -1,14 +1,12 @@
 //! Outdated-install check + auto-update (daemon) and `workstation-connect update` (CLI).
-//! Installed = commit embedded by build.rs; latest = GitHub main. Only laptop/ changes count.
-//! Check: `git ls-remote` for main's sha (no API quota), GitHub compare API only for a sha not
-//! seen before (60 requests/h unauthenticated, shared per IP).
-//! Trigger: push notices via ntfy (`push.rs`), network reconnects, requests; slow poll as fallback.
+//! Installed = version embedded by build.rs; latest = the latest GitHub release (`release.rs`), built
+//! by CI for every push to main that touches laptop/.
+//! Trigger: release notices via ntfy (`push.rs`), network reconnects, requests; slow poll as fallback.
 //! Auto-update: `workstation-connect update` in its own transient unit (`systemd-run --user`), outside the
 //! daemon's cgroup: the update restarts the daemon unit, which would kill a child of it.
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
@@ -16,6 +14,9 @@ use tokio::sync::Notify;
 use tracing::{debug, error, info, trace, warn};
 
 pub mod push;
+pub mod release;
+
+use release::Release;
 
 pub const COMMIT: &str = env!("WORKSTATION_CONNECT_COMMIT");
 /// User-facing version "v<n>" (see build.rs), "unknown" without git history.
@@ -44,9 +45,7 @@ pub fn called_by_updater() -> bool {
     name == b"workstation-connect" && args.next() == Some(b"update")
 }
 
-const REPO: &str = "Rutger505/workstation-connect";
-const GIT_URL: &str = "https://github.com/Rutger505/workstation-connect";
-/// Fallback poll: pushes arrive via ntfy (`push.rs`).
+/// Fallback poll: release notices arrive via ntfy (`push.rs`).
 const EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 /// Until the first check succeeds (boot: network/DNS not up yet) retries start here and double
@@ -58,7 +57,7 @@ pub const FAILED_BACKOFF: Duration = Duration::from_secs(30 * 60);
 pub const UNIT: &str = "workstation-connect-update";
 /// Poll interval while the update unit runs; give up (stop it) after MAX_UPDATE.
 const UPDATE_POLL: Duration = Duration::from_secs(5);
-const MAX_UPDATE: Duration = Duration::from_secs(60 * 60);
+const MAX_UPDATE: Duration = Duration::from_secs(15 * 60);
 /// Wake-up granularity: monotonic sleeps stop during suspend, wall clock doesn't.
 const TICK: Duration = Duration::from_secs(60);
 
@@ -91,7 +90,7 @@ pub struct Check {
     /// Unix seconds when the check finished.
     pub at: u64,
     pub outcome: CheckOutcome,
-    /// GitHub main's short commit; None when the check failed.
+    /// Latest release's version (`v<n>`); None when the check failed.
     pub latest: Option<String>,
     /// Why the check failed.
     pub error: Option<String>,
@@ -101,14 +100,14 @@ pub struct Check {
 #[serde(rename_all = "snake_case")]
 pub enum CheckOutcome {
     UpToDate,
-    /// GitHub main has `laptop/` changes the install lacks (details in `update`).
+    /// A newer release exists (details in `update`).
     Outdated,
-    /// Network, rate limit, …: `update` keeps the previous result.
+    /// Network, no release yet, …: `update` keeps the previous result.
     Failed,
 }
 
 impl Check {
-    fn new(res: &Result<(String, bool)>, at: SystemTime) -> Self {
+    fn new(res: &Result<(Release, bool)>, at: SystemTime) -> Self {
         let at = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         match res {
             Ok((latest, outdated)) => Self {
@@ -118,7 +117,7 @@ impl Check {
                 } else {
                     CheckOutcome::UpToDate
                 },
-                latest: Some(short(latest)),
+                latest: Some(latest.version.clone()),
                 error: None,
             },
             Err(e) => Self {
@@ -134,89 +133,6 @@ impl Check {
 /// Asks the watch loop to check now; fires once that check's result is in the status (before
 /// an auto-update starts). Dropped unanswered when the loop is gone.
 pub type CheckRequest = tokio::sync::oneshot::Sender<()>;
-
-fn short(sha: &str) -> String {
-    sha.chars().take(7).collect()
-}
-
-/// Decides from a GitHub compare `{installed}...{latest}` response. `ahead` = main has commits
-/// the install lacks; `diverged` = also local-only commits (dev build). README-only: not outdated.
-pub fn outdated(compare: &Value) -> bool {
-    let newer = matches!(compare["status"].as_str(), Some("ahead" | "diverged"));
-    let laptop = compare["files"].as_array().is_some_and(|f| {
-        f.iter()
-            .filter_map(|f| f["filename"].as_str())
-            .any(|n| n.starts_with("laptop/"))
-    });
-    newer && laptop
-}
-
-fn get(agent: &ureq::Agent, url: &str, accept: &str) -> Result<String> {
-    agent
-        .get(url)
-        .header("Accept", accept)
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .call()
-        .with_context(|| format!("GET {url}"))?
-        .body_mut()
-        .read_to_string()
-        .with_context(|| format!("read {url}"))
-}
-
-/// main's sha from `git ls-remote <url> refs/heads/main` output.
-pub fn parse_ls_remote(out: &str) -> Option<String> {
-    out.lines().find_map(|l| {
-        let (sha, name) = l.split_once('\t')?;
-        (name.trim() == "refs/heads/main"
-            && sha.len() == 40
-            && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| sha.to_ascii_lowercase())
-    })
-}
-
-/// main's sha via the git protocol: no GitHub API quota.
-async fn latest_main() -> Result<String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new("git")
-            .args(["ls-remote", GIT_URL, "refs/heads/main"])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .context("git ls-remote: no answer in 30 s")?
-    .context("run git")?;
-    if !out.status.success() {
-        bail!(
-            "git ls-remote: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    parse_ls_remote(&String::from_utf8_lossy(&out.stdout)).context("git ls-remote: no main")
-}
-
-/// GitHub compare API: does `latest` have laptop/ changes the install lacks? Err: unknown
-/// (network, rate limit, commit not on GitHub).
-fn compare_blocking(installed: &str, latest: &str) -> Result<bool> {
-    debug!(installed, latest, "GitHub compare API");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .user_agent(USER_AGENT)
-        .build()
-        .into();
-    let compare: Value = serde_json::from_str(&get(
-        &agent,
-        &format!("https://api.github.com/repos/{REPO}/compare/{installed}...{latest}"),
-        "application/vnd.github+json",
-    )?)?;
-    debug!(
-        status = compare["status"].as_str().unwrap_or("?"),
-        files = compare["files"].as_array().map_or(0, Vec::len),
-        "GitHub compare answer"
-    );
-    Ok(outdated(&compare))
-}
 
 /// A failed auto-update, kept in ~/.local/state/workstation-connect/update.failed ("<sha> <unix secs>")
 /// so a daemon restart doesn't retry it right away.
@@ -284,14 +200,14 @@ pub fn may_install(target: &str, failed: Option<&Failed>, now: SystemTime) -> bo
     })
 }
 
-/// Path of the new binary when `cargo install` replaced the running one (/proc reports
+/// Path of the new binary when an update replaced the running one (/proc reports
 /// "<path> (deleted)"), else None.
 pub fn replaced_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     exe.to_str()?.strip_suffix(" (deleted)").map(PathBuf::from)
 }
 
-/// The running binary; after `cargo install` replaced it, /proc reports "<path> (deleted)".
+/// The running binary; after an update replaced it, /proc reports "<path> (deleted)".
 fn current_exe() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|e| {
         debug!("current exe unknown ({e}): workstation-connect from PATH");
@@ -325,11 +241,9 @@ async fn start_unit() -> Result<()> {
     let mut cmd = Command::new("systemd-run");
     cmd.args(["--user", "--unit", UNIT, "--collect", "--quiet"])
         .arg("--description=workstation-connect auto-update");
-    // The user manager's environment may lack the toolchain the daemon was started with.
-    for var in ["PATH", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
-        if std::env::var_os(var).is_some() {
-            cmd.arg(format!("--setenv={var}"));
-        }
+    // `update` finds the install on PATH, which the user manager's environment may lack.
+    if std::env::var_os("PATH").is_some() {
+        cmd.arg("--setenv=PATH");
     }
     let out = cmd
         .arg("--")
@@ -379,7 +293,7 @@ enum Wake {
     Timer,
     Reconnected,
     Requested,
-    /// Push to main or (re)connect of the ntfy stream.
+    /// Release published or (re)connect of the ntfy stream.
     Pushed,
 }
 
@@ -454,24 +368,13 @@ fn answer(
     }
 }
 
-/// main's sha and whether it's outdated. `checked` caches the last compare API answer.
-async fn check_once(checked: &mut Option<(String, bool)>) -> Result<(String, bool)> {
-    let latest = latest_main().await?;
-    if latest == COMMIT {
-        return Ok((latest, false));
-    }
-    if let Some((sha, out)) = checked.as_ref()
-        && *sha == latest
-    {
-        debug!(latest = %short(&latest), outdated = *out, "main unchanged since the last compare");
-        return Ok((latest, *out));
-    }
-    let l = latest.clone();
-    let out = tokio::task::spawn_blocking(move || compare_blocking(COMMIT, &l))
+/// The latest release and whether it's newer than this build.
+async fn check_once() -> Result<(Release, bool)> {
+    let latest = tokio::task::spawn_blocking(release::latest_blocking)
         .await
-        .context("compare task")??;
-    *checked = Some((latest.clone(), out));
-    Ok((latest, out))
+        .context("release check task")??;
+    let newer = latest.commit != COMMIT && latest.newer_than(VERSION);
+    Ok((latest, newer))
 }
 
 /// Daemon task: reports the outdated state on every successful check (None: up to date) and
@@ -509,8 +412,6 @@ pub async fn watch(
     } else {
         debug!("first update check: right away");
     }
-    // Last sha the compare API was asked about, and its answer.
-    let mut checked: Option<(String, bool)> = None;
     let mut failed = load_failed();
     // Failed checks in a row, and whether any check succeeded since start.
     let mut fails: u32 = 0;
@@ -518,7 +419,7 @@ pub async fn watch(
     loop {
         debug!(requests = waiting.len(), "checking for updates");
         let t = std::time::Instant::now();
-        let res = check_once(&mut checked).await;
+        let res = check_once().await;
         debug!(
             elapsed_ms = t.elapsed().as_millis() as u64,
             ok = res.is_ok(),
@@ -542,13 +443,13 @@ pub async fn watch(
             Ok((latest, true)) => {
                 let mut u = Update {
                     installed: VERSION.into(),
-                    latest: short(&latest),
+                    latest: latest.version.clone(),
                     state: UpdateState::Available,
                 };
                 let install = if !auto {
                     info!("update available: {} → {}", u.installed, u.latest);
                     false
-                } else if !may_install(&latest, failed.as_ref(), SystemTime::now()) {
+                } else if !may_install(&latest.commit, failed.as_ref(), SystemTime::now()) {
                     info!(
                         "update {} → {}: failed before, retrying after {} min or a newer commit",
                         u.installed,
@@ -563,7 +464,7 @@ pub async fn watch(
                     true
                 };
                 report(Some(u.clone()));
-                // Before installing: the install can take minutes, the asker wants the state.
+                // Before installing: the install can take a while, the asker wants the state.
                 answer(&mut waiting, &mut requests);
                 if install {
                     let res = match start_unit().await {
@@ -573,7 +474,7 @@ pub async fn watch(
                     if let Err(e) = res {
                         warn!("auto-update to {} failed: {e:#}", u.latest);
                         let f = Failed {
-                            target: latest.clone(),
+                            target: latest.commit.clone(),
                             at: SystemTime::now(),
                         };
                         save_failed(&f);
@@ -608,9 +509,9 @@ pub async fn watch(
     }
 }
 
-/// `workstation-connect update`: reinstall from main, restart the daemon if it runs.
+/// `workstation-connect update`: install the latest release, restart the daemon if it runs.
 pub async fn run(pause: bool) -> Result<()> {
-    info!(installed = VERSION, "update: installing GitHub main");
+    info!(installed = VERSION, "update: installing the latest release");
     let t = std::time::Instant::now();
     let r = install().await;
     match &r {
@@ -628,10 +529,7 @@ pub async fn run(pause: bool) -> Result<()> {
     r
 }
 
-/// Persistent clone + build dir under ~/.cache/workstation-connect. `cargo install --git` with a kept
-/// target dir reused the old workstation-connect build after a new commit (git sources aren't fingerprinted
-/// by content), so update builds a local clone with `--path`: mtime fingerprints catch every change.
-/// Safe to delete (next update is a full build again).
+/// ~/.cache/workstation-connect: update lock, kdeconnect sources and recipe.
 pub(crate) fn cache_dir() -> std::path::PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
@@ -641,41 +539,7 @@ pub(crate) fn cache_dir() -> std::path::PathBuf {
         .join("workstation-connect")
 }
 
-async fn run_ok(cmd: &mut Command, what: &str) -> Result<()> {
-    let t = std::time::Instant::now();
-    info!("update: {what}");
-    let status = cmd
-        .status()
-        .await
-        .with_context(|| format!("start {what}"))?;
-    if !status.success() {
-        bail!("{what}: {status}");
-    }
-    debug!(
-        elapsed_ms = t.elapsed().as_millis() as u64,
-        "update: {what} done"
-    );
-    Ok(())
-}
-
-async fn git_out(src: &std::path::Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(src)
-        .args(args)
-        .output()
-        .await?;
-    if !out.status.success() {
-        bail!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// Held for the whole install: an auto-update and one from the menu must not build at once.
+/// Held for the whole install: an auto-update and one from the menu must not run at once.
 fn lock(cache: &std::path::Path) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
     std::fs::create_dir_all(cache)?;
@@ -691,76 +555,53 @@ fn lock(cache: &std::path::Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
+/// The installed binary: the one on PATH, like the user unit's `env workstation-connect`.
+fn installed_bin() -> Result<PathBuf> {
+    let path = std::env::var_os("PATH").context("PATH not set")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join("workstation-connect"))
+        .find(|f| f.is_file())
+        .context("workstation-connect isn't on PATH: install it first (README)")
+}
+
+/// TRANSITIONAL (Dec 2026): updates used to compile here; drops that clone + build dir (GBs).
+/// Remove once every laptop installs releases.
+fn remove_build_leftovers(cache: &std::path::Path) {
+    for dir in ["src", "target"].map(|d| cache.join(d)) {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => info!(dir = %dir.display(), "leftovers of compiled updates removed"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("remove {}: {e}", dir.display()),
+        }
+    }
+}
+
+/// Downloads the latest release over the installed binary; None: already installed.
+fn install_release() -> Result<Option<Release>> {
+    let bin = installed_bin()?;
+    let release = release::latest_blocking()?;
+    match release::build_commit(&bin) {
+        Ok(c) if c == release.commit => {
+            info!(version = %release.version, "update: already installed");
+            println!("already up to date: {}", release.version);
+            return Ok(None);
+        }
+        Ok(c) => debug!(installed = %c, latest = %release.commit, "update: other build installed"),
+        Err(e) => warn!("installed build unknown, replacing it: {e:#}"),
+    }
+    println!("downloading {}", release.version);
+    release::install_blocking(&release, &bin)?;
+    println!("installed {} ({})", release.version, bin.display());
+    Ok(Some(release))
+}
+
 async fn install() -> Result<()> {
     let cache = cache_dir();
     let _lock = lock(&cache)?;
-    let src = cache.join("src");
-    if !src.join(".git").exists() {
-        if src.exists() {
-            std::fs::remove_dir_all(&src).with_context(|| format!("remove {}", src.display()))?;
-        }
-        std::fs::create_dir_all(&cache)?;
-        run_ok(
-            Command::new("git")
-                .args(["clone", "--quiet", GIT_URL])
-                .arg(&src),
-            "git clone",
-        )
-        .await?;
-    } else {
-        run_ok(
-            Command::new("git")
-                .arg("-C")
-                .arg(&src)
-                .args(["fetch", "--quiet", "origin", "main"]),
-            "git fetch",
-        )
-        .await?;
-        run_ok(
-            Command::new("git").arg("-C").arg(&src).args([
-                "checkout",
-                "--quiet",
-                "--force",
-                "-B",
-                "main",
-                "FETCH_HEAD",
-            ]),
-            "git checkout",
-        )
-        .await?;
-    }
-    let head = git_out(&src, &["rev-parse", "HEAD"]).await?;
-    run_ok(
-        Command::new("cargo")
-            .args(["install", "--force", "--locked", "--path"])
-            .arg(src.join("laptop"))
-            .arg("--target-dir")
-            .arg(cache.join("target")),
-        "cargo install",
-    )
-    .await?;
-    // Guard against a stale build ever again: the installed binary must report the fetched commit.
-    // Runs the binary just installed (always has --build-commit), never the one running this.
-    let commit = Command::new("workstation-connect")
-        .arg("--build-commit")
-        .output()
+    tokio::task::spawn_blocking(install_release)
         .await
-        .context("run workstation-connect")?;
-    let commit = String::from_utf8_lossy(&commit.stdout).trim().to_string();
-    if commit != head {
-        bail!(
-            "installed build `{commit}`, expected commit {head} (PATH has another workstation-connect, or stale build: delete {})",
-            cache.display()
-        );
-    }
-    // Prints "… v<n> (<short>)": we're the parent (see called_by_updater).
-    let version = Command::new("workstation-connect")
-        .arg("--version")
-        .output()
-        .await
-        .context("run workstation-connect")?;
-    let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
-    println!("installed {version}");
+        .context("install task")??;
+    remove_build_leftovers(&cache);
     let unit = "workstation-connect";
     let active = match Command::new("systemctl")
         .args(["--user", "is-active", "--quiet", unit])
@@ -792,7 +633,6 @@ async fn install() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn retry_fast_until_first_success() {
@@ -801,33 +641,6 @@ mod tests {
         assert_eq!(secs(7, false), 300);
         assert_eq!(secs(100, false), 300);
         assert_eq!(secs(1, true), 300);
-    }
-
-    fn cmp(status: &str, files: &[&str]) -> Value {
-        let files: Vec<_> = files.iter().map(|f| json!({"filename": f})).collect();
-        json!({"status": status, "files": files})
-    }
-
-    #[test]
-    fn outdated_only_for_newer_laptop_changes() {
-        assert!(outdated(&cmp("ahead", &["README.md", "laptop/src/ctl.rs"])));
-        assert!(outdated(&cmp("diverged", &["laptop/Cargo.lock"])));
-        assert!(!outdated(&cmp("ahead", &["README.md", "android/x.kt"])));
-        assert!(!outdated(&cmp("behind", &["laptop/src/ctl.rs"])));
-        assert!(!outdated(&cmp("identical", &[])));
-        assert!(!outdated(&json!({"message": "Not Found"})));
-    }
-
-    #[test]
-    fn parses_ls_remote() {
-        let sha = "0123456789abcdef0123456789ABCDEF01234567";
-        assert_eq!(
-            parse_ls_remote(&format!("{sha}\trefs/heads/main\n")),
-            Some(sha.to_ascii_lowercase())
-        );
-        assert_eq!(parse_ls_remote(&format!("{sha}\trefs/heads/mainx\n")), None);
-        assert_eq!(parse_ls_remote("abc\trefs/heads/main"), None);
-        assert_eq!(parse_ls_remote(""), None);
     }
 
     #[test]
@@ -851,18 +664,24 @@ mod tests {
     #[test]
     fn check_outcome() {
         let at = UNIX_EPOCH + Duration::from_secs(42);
-        let sha = "0123456789abcdef0123456789abcdef01234567".to_string();
-        let c = Check::new(&Ok((sha.clone(), false)), at);
+        let release = Release {
+            version: "v12".into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 0,
+        };
+        let c = Check::new(&Ok((release.clone(), false)), at);
         assert_eq!((c.at, c.outcome), (42, CheckOutcome::UpToDate));
-        assert_eq!(c.latest.as_deref(), Some("0123456"));
+        assert_eq!(c.latest.as_deref(), Some("v12"));
         assert_eq!(
-            Check::new(&Ok((sha, true)), at).outcome,
+            Check::new(&Ok((release.clone(), true)), at).outcome,
             CheckOutcome::Outdated
         );
         let c = Check::new(&Err(anyhow::anyhow!("no network")), at);
         assert_eq!(c.outcome, CheckOutcome::Failed);
         assert_eq!((c.latest, c.error.as_deref()), (None, Some("no network")));
-        let v = serde_json::to_value(Check::new(&Ok(("a".into(), false)), at)).unwrap();
+        let v = serde_json::to_value(Check::new(&Ok((release, false)), at)).unwrap();
         assert_eq!(v["outcome"], "up_to_date");
     }
 

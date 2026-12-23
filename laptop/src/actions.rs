@@ -667,11 +667,11 @@ mod tests {
     #[test]
     fn info_line_states() {
         let info = |v: &MenuStatus| info_line("v12", v);
-        let ok = json!({"at": 1, "outcome": "up_to_date", "latest": "abc1234", "error": null});
-        let out = json!({"at": 1, "outcome": "outdated", "latest": "def5678", "error": null});
+        let ok = json!({"at": 1, "outcome": "up_to_date", "latest": "v12", "error": null});
+        let out = json!({"at": 1, "outcome": "outdated", "latest": "v13", "error": null});
         let bad =
-            json!({"at": 1, "outcome": "failed", "latest": null, "error": "git ls-remote: …"});
-        let upd = |state: &str| json!({"installed": "v12", "latest": "def5678", "state": state});
+            json!({"at": 1, "outcome": "failed", "latest": null, "error": "no network"});
+        let upd = |state: &str| json!({"installed": "v12", "latest": "v13", "state": state});
 
         assert_eq!(
             info(&checked(Value::Null, ok.clone())),
@@ -679,13 +679,13 @@ mod tests {
         );
         assert_eq!(
             info(&checked(upd("available"), out.clone())),
-            "󰋼  workstation-connect v12 · newer version on GitHub (def5678)"
+            "󰋼  workstation-connect v12 · newer version on GitHub (v13)"
         );
         assert!(
             info(&checked(upd("updating"), out.clone()))
                 .ends_with("· newer version on GitHub, updating…")
         );
-        assert!(info(&checked(upd("failed"), out)).ends_with("(def5678), last update failed"));
+        assert!(info(&checked(upd("failed"), out)).ends_with("(v13), last update failed"));
         assert!(info(&checked(Value::Null, bad.clone())).ends_with("· update check failed"));
         // Failed check with an older outdated result: the failure wins, update item stays.
         assert!(info(&checked(upd("available"), bad.clone())).ends_with("· update check failed"));
@@ -723,7 +723,7 @@ mod tests {
 
     #[test]
     fn update_item_only_when_installable() {
-        let upd = |state: &str| json!({"installed": "v12", "latest": "def5678", "state": state});
+        let upd = |state: &str| json!({"installed": "v12", "latest": "v13", "state": state});
         assert!(offer_update(&checked(upd("available"), Value::Null)));
         assert!(offer_update(&checked(upd("failed"), Value::Null)));
         assert!(!offer_update(&checked(upd("updating"), Value::Null)));
