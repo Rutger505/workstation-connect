@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::daemon::{Mode, socket_path};
 use crate::kde::{Kde, Phone};
 use anyhow::{Context, Result};
+use futures::{FutureExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -39,14 +40,7 @@ pub enum KdeView {
     Phone(Phone),
 }
 
-async fn kde_view(kde: &mut Option<Kde>, want: Option<&str>) -> KdeView {
-    if kde.is_none() {
-        match Kde::connect().await {
-            Ok(k) => *kde = Some(k),
-            Err(e) => return KdeView::Error(e.to_string()),
-        }
-    }
-    let k = kde.as_ref().expect("set above");
+async fn kde_view(k: &Kde, want: Option<&str>) -> KdeView {
     let id = match k.find_phone(want).await {
         Ok(id) => id,
         Err(e) => return KdeView::Error(e.to_string()),
@@ -74,8 +68,37 @@ fn reexec_if_updated(failed: &mut bool) {
     *failed = true;
 }
 
+const KDE_RETRY: Duration = Duration::from_secs(5);
+/// Fallback for a change kdeconnectd sent no signal for.
+const KDE_REFRESH: Duration = Duration::from_secs(120);
+/// One change comes as several signals.
+const KDE_SETTLE: Duration = Duration::from_millis(300);
+
+type KdeSession = (Kde, Box<dyn Stream<Item = ()> + Send + Unpin>);
+
+async fn kde_session(session: &mut Option<KdeSession>) -> Result<&mut KdeSession> {
+    if session.is_none() {
+        let kde = Kde::connect().await?;
+        let changes = Box::new(kde.phone_changes().await?);
+        *session = Some((kde, changes));
+    }
+    Ok(session.as_mut().expect("set above"))
+}
+
+async fn wait_for_change(changes: &mut (impl Stream<Item = ()> + Unpin)) {
+    match tokio::time::timeout(KDE_REFRESH, changes.next()).await {
+        Ok(Some(())) => {
+            tokio::time::sleep(KDE_SETTLE).await;
+            while let Some(Some(())) = changes.next().now_or_never() {}
+        }
+        // Stream ended: the bus is gone, the next read fails and reconnects
+        Ok(None) => tokio::time::sleep(KDE_RETRY).await,
+        Err(_) => trace!("waybar: kde connect: fallback refresh"),
+    }
+}
+
 /// Streams waybar JSON (return-type json) forever: daemon status (Bluetooth link/hotspot) merged with
-/// KDE Connect (polled every 5 s). Survives daemon and kdeconnectd restarts.
+/// KDE Connect (read again on its D-Bus signals). Survives daemon and kdeconnectd restarts.
 pub async fn waybar() -> Result<()> {
     let (daemon_tx, mut daemon_rx) = watch::channel::<Option<Value>>(None);
     tokio::spawn(async move {
@@ -126,11 +149,15 @@ pub async fn waybar() -> Result<()> {
                 None
             }
         };
-        let mut kde = None;
+        let mut session = None;
         loop {
-            let view = kde_view(&mut kde, want.as_deref()).await;
+            // Watched before reading, so a change during the read isn't missed
+            let view = match kde_session(&mut session).await {
+                Ok((kde, _)) => kde_view(kde, want.as_deref()).await,
+                Err(e) => KdeView::Error(e.to_string()),
+            };
             if matches!(view, KdeView::Error(_)) {
-                kde = None; // reconnect next time (bus or kdeconnectd restarted)
+                session = None; // reconnect next time (bus or kdeconnectd restarted)
             }
             kde_tx.send_if_modified(|old| {
                 if *old != view {
@@ -143,7 +170,10 @@ pub async fn waybar() -> Result<()> {
                     false
                 }
             });
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            match &mut session {
+                Some((_, changes)) => wait_for_change(changes).await,
+                None => tokio::time::sleep(KDE_RETRY).await,
+            }
         }
     });
 
