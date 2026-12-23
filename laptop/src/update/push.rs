@@ -1,6 +1,6 @@
-//! Push trigger for the update check: a GitHub webhook posts `<ref> <after-sha>` to a public
-//! ntfy.sh topic on every push; this thread streams the topic and wakes the check (`pushed`)
-//! on a push to main and on every (re)connect (covers pushes missed while disconnected).
+//! Push trigger for the update check: a GitHub webhook posts `<action> <tag>` to a public ntfy.sh
+//! topic on every release event; this thread streams the topic and wakes the check (`pushed`)
+//! on `published` and on every (re)connect (covers releases missed while disconnected).
 //! Blocking ureq in its own thread; the check itself stays in `watch` (one at a time, a wake
 //! during a check is kept as one Notify permit).
 
@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::{debug, info, info_span, trace, warn};
 
-/// Public repo: the topic isn't a secret, only a push notice (ref + sha) lands there.
+/// Public repo: the topic isn't a secret, only release notices (action + tag) land there.
 const TOPIC: &str = "rutger505-workstation-connect-570314c7116126bc";
-const BRANCH: &str = "refs/heads/main";
+/// Release event action that means "assets are up, this is the latest".
+const PUBLISHED: &str = "published";
 /// ntfy sends a keepalive every ~45 s: silence this long = dead link (suspend, network switch).
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const BACKOFF_MIN: Duration = Duration::from_secs(30);
@@ -26,7 +27,7 @@ const MAX_LINE: u64 = 64 * 1024;
 pub enum Event {
     Open,
     Keepalive,
-    /// Push notice: the ref (first word of the message).
+    /// Release notice: the action (first word of the message).
     Message(String),
     /// Unknown event type (e.g. `poll_request`).
     Other(String),
@@ -53,7 +54,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
 pub fn triggers(ev: &Event) -> bool {
     match ev {
         Event::Open => true,
-        Event::Message(r) => r == BRANCH,
+        Event::Message(r) => r == PUBLISHED,
         Event::Keepalive | Event::Other(_) => false,
     }
 }
@@ -151,8 +152,8 @@ fn stream(
                 *backoff = BACKOFF_MIN;
             }
             Event::Keepalive => trace!("update push stream: keepalive"),
-            Event::Message(r) if triggers(&ev) => debug!(git_ref = %r, "push to main"),
-            Event::Message(r) => debug!(git_ref = %r, "push not to main: skipped"),
+            Event::Message(a) if triggers(&ev) => debug!(action = %a, "release published"),
+            Event::Message(a) => debug!(action = %a, "other notice: skipped"),
             Event::Other(t) => debug!(event = %t, "update push stream: event ignored"),
         }
         if triggers(&ev) {
@@ -176,8 +177,8 @@ mod tests {
             Some(Event::Keepalive)
         );
         assert_eq!(
-            parse_line(r#"{"event":"message","message":"refs/heads/main d3e27d4"}"#),
-            Some(Event::Message("refs/heads/main".into()))
+            parse_line(r#"{"event":"message","message":"published v12"}"#),
+            Some(Event::Message("published".into()))
         );
         assert_eq!(
             parse_line(r#"{"event":"poll_request"}"#),
@@ -192,12 +193,11 @@ mod tests {
     }
 
     #[test]
-    fn only_open_and_main_trigger() {
+    fn only_open_and_published_trigger() {
         assert!(triggers(&Event::Open));
-        assert!(triggers(&Event::Message("refs/heads/main".into())));
-        assert!(!triggers(&Event::Message("refs/heads/ntfy-update".into())));
-        assert!(!triggers(&Event::Message("refs/tags/v1".into())));
-        assert!(!triggers(&Event::Message("refs/heads/main-old".into())));
+        assert!(triggers(&Event::Message("published".into())));
+        assert!(!triggers(&Event::Message("created".into())));
+        assert!(!triggers(&Event::Message("released".into())));
         assert!(!triggers(&Event::Message(String::new())));
         assert!(!triggers(&Event::Keepalive));
         assert!(!triggers(&Event::Other("poll_request".into())));

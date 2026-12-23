@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# publish <binary> <tag>: GitHub release with the binary + update.json, the manifest the updater
+# reads via releases/latest/download. Runs in CI (GH_TOKEN, GITHUB_REPOSITORY).
+set -euo pipefail
+
+bin="$1" tag="$2"
+name="$(basename "$bin")"
+commit="$(git rev-parse HEAD)"
+
+[ "$("$bin" --build-commit)" = "$commit" ] || { echo "$bin isn't built from $commit" >&2; exit 1; }
+if gh release view "$tag" >/dev/null 2>&1; then
+  echo "$tag is already released, nothing to do"
+  exit 0
+fi
+# A re-run of an old workflow must not become the latest release.
+latest="$(gh release list --limit 1 --json tagName -q '.[].tagName')"
+if [ -n "$latest" ] && ! git merge-base --is-ancestor "$latest" HEAD; then
+  echo "latest release $latest isn't an ancestor of $commit, not releasing" >&2
+  exit 1
+fi
+
+out="$(mktemp -d)"
+cp "$bin" "$out/$name"
+jq -n --arg version "$tag" --arg commit "$commit" \
+  --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$name" \
+  --arg sha256 "$(sha256sum "$bin" | cut -d' ' -f1)" --argjson size "$(stat -c %s "$bin")" \
+  '{version: $version, commit: $commit, url: $url, sha256: $sha256, size: $size}' >"$out/update.json"
+cat "$out/update.json"
+gh release create "$tag" --target "$commit" --latest --title "$tag" \
+  --notes "$(git log -1 --format='%s%n%n%b')" "$out/$name" "$out/update.json"

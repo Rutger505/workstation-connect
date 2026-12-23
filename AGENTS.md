@@ -32,10 +32,10 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - Screen: `screen.rs` `run` (adb candidates: device → mDNS → remembered → Tailscale, else Shizuku route), `screen_session.rs` (`request` via daemon, `Relay`, fake-phone e2e tests), `screenwire.rs` (wire crypto; twin app `scrcpy/ScreenWire.kt`), `adb_shim.rs` (fake adb, pure `answer`).
 - `bt_release.rs` `run`: `bluetooth-release` subcommand (ctl `bluetooth_release` → `Cmd::BluetoothRelease`), `parse_mac`; `for_phone`: the phone's `BtReleaseRequest` → BlueZ disconnect → `Cmd::BluetoothReleaseReply`.
 - `unpair.rs` `run`: `unpair` subcommand, best-effort steps (KDE Connect, Tailscale custom device, `screen.json`, Bluetooth bond) + summary.
-- `update.rs`: check (`ls-remote`, compare API), `watch`, `run` (clone + `cargo install --path`, transient unit `UNIT`); `update/push.rs` ntfy stream.
+- `update.rs`: check, `watch`, `run` (transient unit `UNIT`); `update/release.rs` manifest `Release` + download/verify/replace; `update/push.rs` ntfy stream. `.github/workflows/release.yml` + `.github/publish`: push touching `laptop/` → test, build, GitHub release.
 - `logs.rs` `Uploader`/`Reason`/`upload` (journal → S3 bucket) + `sigv4.rs`; `selftest.rs` `run`/`Step`/`render`; `logging.rs` `init`/`Kind`; `config.rs` `Config` (`config.toml`, `deny_unknown_fields`).
 - `unit.rs` `sync`: installs/updates the shipped systemd user unit at daemon start.
-- TRANSITIONAL: `logs::migrate_key_names` (+ `OLD_*_VAR`), `update::called_by_updater`.
+- TRANSITIONAL: `logs::migrate_key_names` (+ `OLD_*_VAR`), `update::called_by_updater`, `update::remove_build_leftovers`.
 - `laptop/dist/`: unit + example config; `laptop/kdeconnect/`: pin, deps, patches, `build`, `kdeconnectd.service`.
 
 ## Data flow
@@ -46,7 +46,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - KDE Connect: `kde_watch`/`kde_watchdog`/`bt_adapter_watch` probe and restart kdeconnectd; `tailscale_watch` exchanges IPs (`Cmd::TailscaleAddr` ↔ `PhoneState.tailscale`) into `customDevices`; `wifi_guard` → `Cmd::NetChanged`.
 - Screen (Shizuku): CLI → ctl `screen_session` → `Cmd::ScreenSession` → `ScreenReply` (key) → `Relay` ↔ phone helper; scrcpy talks to `adb_shim` over `$WSC_SCREEN_SOCK`.
 - Bluetooth release: CLI → ctl `bluetooth_release` → `Cmd::BluetoothRelease` → `BtReleaseReply` (phone's Shizuku helper disconnects the device); caller connects it afterwards. Other way: `BtReleaseRequest` frame → `LinkEvent::ReleaseRequested` → `link_events` → `bt_release::for_phone`; the phone connects it afterwards.
-- Update: push (ntfy) / reconnect / poll → `update::watch` → `systemd-run` `workstation-connect update` → daemon restart.
+- Update: release published (ntfy) / reconnect / poll → `update::watch` → `systemd-run` `workstation-connect update` → daemon restart.
 
 ## Recipes
 
@@ -59,17 +59,17 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Menu action / CLI subcommand**: `Command` variant + `name()` + `run` arm in main.rs (actions also in the `action` logging match) → `Action` (+ `label`, `failed`, `MENU`) + `actions::run` arm → README CLI.
 - **Config key**: field + doc comment in `Config` with serde default (`deny_unknown_fields`: removed keys stay as obsolete `IgnoredAny` + `obsolete_keys`) → `dist/config.example.toml` → README.
 - **Log upload trigger**: `Reason` variant + `ALL` (length) + `as_str` → `uploader.trigger(..)`.
-- **Update path** (`update.rs`, `push.rs`, `build.rs`): keep old installs able to update to the new one; tests with fake `ls-remote`/compare output.
+- **Update path** (`update.rs`, `push.rs`, `build.rs`): keep old installs able to update to the new one; `update.json` keys and the asset name stay; tests in `update/release.rs`.
 
 ## Rules
 
 - **Git**: no PRs, never commit on `main` itself: branch in a worktree `../workstation-connect-<name>`, commit there, then in the main checkout `git pull --ff-only && git merge --no-ff <branch> && git push` (PR only for big renames). Public repo, MIT.
-- Every merge touching `laptop/` is a release: laptops auto-update within minutes (webhook → ntfy, `update/push.rs`; 30 min poll = fallback only). Merge only checked builds; a broken daemon start or `update` breaks the update path.
+- Every merge touching `laptop/` is a release: CI builds and publishes it, laptops auto-update once it is up (webhook → ntfy, `update/push.rs`; 30 min poll = fallback only). Merge only checked builds, then check that the release run is green; a broken daemon start or `update` breaks the update path.
 - **Check**: clippy `--all-targets` clean + `cargo test` (Commands).
 - **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys, screen session key).
 - **Protocol**: README + `proto.rs` + `Proto.kt` together, `screenwire.rs` ↔ `ScreenWire.kt` likewise (README test vector asserted on both sides); bump `VERSION` in `Proto.kt` (phone reports it). Cmds 2/4 and flag 2 retired: never reuse.
 - Name: always `workstation-connect`, never `wsconnect` (code, env vars, files, bucket). Left on purpose: `spike/` (history), the old key names in `logs.rs` (TRANSITIONAL).
-- Laptop install for real: Rutger505/workstation optional group `workstation-connect` (`install/optional/workstation-connect{,.arch,.fedora}.sh`: cargo install, unit, config, portal, Tailscale + ufw). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
+- Laptop install for real: Rutger505/workstation optional group `workstation-connect` (`install/optional/workstation-connect{,.arch,.fedora}.sh`: release binary, unit, config, portal, Tailscale + ufw). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
 - **Docs**: behaviour change → README. Moving/renaming a module, file or key type → update the Map/Recipes here in the same change.
 - Text (UI, docs, commits) English.
 
@@ -97,7 +97,6 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - Every bluetoothd D-Bus call needs a timeout (`phone.rs` `CALL`): after S4 resume bluetoothd can stop answering; bluer then waits 120 s, zbus forever.
 - bluetoothd 5.87 segfaulted (SEGV_ACCERR) repeatedly while the daemon ran (2026-11-15); trigger unknown, not reported upstream.
 - Never hold a tokio `watch` `borrow()` guard across `send`/`send_replace` on the same channel or an await: deadlock (00509d3). Copy the value first.
-- Never `cargo install --git` with a kept `--target-dir`: git sources aren't content-fingerprinted, it reinstalls the old build. `update` clones + `cargo install --path`.
 - kdeconnectd can hang for days with its name on the bus (every call times out, pairing silently fails): every call needs a timeout (`kde.rs` `CALL`); `kde_watchdog` restarts its unit. It never re-finds a Bluetooth adapter that was gone (suspend unloads btusb): `bt_adapter_watch` restarts it. Its logs: QT_LOGGING_RULES drop-in from `setup`, never `kdeconnect.plugin.*` (content).
 - No shared LAN (eduroam): KDE Connect only finds the phone via custom devices = Tailscale IPs (v6, `tailscale.rs`); non-tailnet phone addresses are ignored. `customDevices` is a real D-Bus property but Qt never emits PropertiesChanged: read it uncached.
 - `NetChanged` (cmd 3) exists because a dead TCP KDE Connect link stays "connected" ~15 min after the laptop leaves a Wi-Fi.

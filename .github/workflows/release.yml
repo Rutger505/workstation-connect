@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: ["laptop/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Oldest glibc the binary has to run on; newer distros are fine with it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: laptop
+    env:
+      CARGO_TERM_COLOR: never
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev pkg-config
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: laptop
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      # The binary's own v<n> (build.rs), so the tag can't disagree with it.
+      - run: |
+          bin=target/release/workstation-connect
+          ../.github/publish "$bin" "$("$bin" --version | cut -d' ' -f2)"

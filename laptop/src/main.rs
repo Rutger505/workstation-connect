@@ -102,7 +102,7 @@ enum Command {
     },
     /// Store the write-only key for log uploads (~/.config/workstation-connect/logs.env).
     LogsKey { access: String, secret: String },
-    /// Reinstall workstation-connect from GitHub main (cargo install), restart the daemon.
+    /// Install the latest GitHub release, restart the daemon.
     Update {
         /// Wait for Enter at the end (menu runs it in a fresh terminal).
         #[arg(long, hide = true)]
