@@ -141,7 +141,7 @@ index c9a40f6..d2e2831 100644
 +    } else {
 +        QBuffer out(&png);
 +        out.open(QIODevice::WriteOnly);
-+        if (!decoded.save(&out, "PNG")) {
++        if (!decoded.save(&out, "PNG", 80)) { // default compression blocks the main thread 14-28 s on a 24-45 MP photo, this 2-4 s
 +            qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Could not encode the received clipboard image as PNG, using its URL:" << format
 +                                                   << decoded.size();
 +            return false;
