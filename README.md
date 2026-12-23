@@ -168,10 +168,10 @@ echo '{"remote": ["org.kde.kdeconnect.daemon"]}' > ~/.config/xdg-desktop-portal-
 # also when D-Bus activates it: `kdeconnect build` writes the unit + D-Bus activation file and links
 # org.kde.kdeconnect.daemon.desktop into ~/.local/share/applications (the portal needs it to keep the app ID)
 
-# KDE Connect over Tailscale: Tailscale up on both; ufw (default deny incoming) must let KDE Connect
-# in on tailscale0 (workstation's optional group workstation-connect does this):
-sudo ufw allow in on tailscale0 to any port 1714:1764 proto tcp
-sudo ufw allow in on tailscale0 to any port 1714:1764 proto udp
+# KDE Connect over a shared LAN, or over Tailscale without one (Tailscale up on both): ufw (default deny
+# incoming) must let KDE Connect in on every interface (workstation's optional group workstation-connect does this):
+sudo ufw allow 1714:1764/tcp
+sudo ufw allow 1714:1764/udp
 
 workstation-connect setup   # once, after pairing in the app: laptop notifications → phone, Bluetooth link, share_dir,
                             # kdeconnectd logging drop-in (restarts kdeconnectd when it changed)
