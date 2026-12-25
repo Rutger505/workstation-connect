@@ -795,7 +795,7 @@ mod tests {
     }
 
     /// The real scrcpy against the fake phone: its adb usage must stay what the shim answers.
-    /// `WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test real_scrcpy -- --ignored`
+    /// `cargo build && WSC_TEST_BIN=$PWD/target/debug/workstation-connect cargo test real_scrcpy -- --ignored`
     #[tokio::test]
     #[ignore = "needs scrcpy + WSC_TEST_BIN=<built workstation-connect binary>"]
     async fn real_scrcpy() {
@@ -831,7 +831,7 @@ mod tests {
             got.push(next(&mut ev).await);
         }
         let start = got.iter().find(|e| e.starts_with("start ")).expect("START");
-        assert!(start.starts_with("start 5.0.1\0scid="), "{start:?}");
+        assert!(start.starts_with("start 5.1\0scid="), "{start:?}");
         assert!(start.contains("\0tunnel_forward=true"), "{start:?}");
         assert!(start.contains("\0stay_awake=true"), "{start:?}");
         let streams: Vec<_> = got.iter().filter(|e| e.starts_with("stream ")).collect();

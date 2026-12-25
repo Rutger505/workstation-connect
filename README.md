@@ -395,10 +395,10 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
 ## Build
 
 ```
-cd laptop && cargo test && cargo build --release
+cd laptop && cargo test && cargo build --release   # release builds and publishing: CI (release.yml)
 ```
 Real scrcpy (installed) against the fake phone, checks its adb usage still matches the shim:
-`WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test real_scrcpy -- --ignored`.
+`cargo build && WSC_TEST_BIN=$PWD/target/debug/workstation-connect cargo test real_scrcpy -- --ignored`.
 `src/net.rs` against a real iwd on simulated radios (two access points, captive portal; own network
 namespaces and D-Bus, needs sudo; packages in the script's header), from `laptop/`:
 `test/iwd-rig "$(ls -t $PWD/target/debug/deps/workstation_connect-* | grep -v '\.' | head -1)" real_iwd --ignored --nocapture`.

@@ -11,8 +11,7 @@ cd laptop
 cargo clippy -q --all-targets --message-format=short --color=never   # must be clean
 cargo test -q                          # inline #[cfg(test)] modules, no phone/iwd/BT needed
 cargo test -q logic::                  # one module or name substring
-cargo build -q --release --message-format=short --color=never
-WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test -q real_scrcpy -- --ignored   # real scrcpy vs fake phone
+cargo build -q && WSC_TEST_BIN=$PWD/target/debug/workstation-connect cargo test -q real_scrcpy -- --ignored   # real scrcpy vs fake phone
 test/iwd-rig "$(ls -t $PWD/target/debug/deps/workstation_connect-* | grep -v '\.' | head -1)" real_iwd --ignored --nocapture   # net.rs vs real iwd (hwsim, ~1 min, sudo)
 bash -n kdeconnect/build               # after editing the kdeconnect build script
 ```
