@@ -35,7 +35,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - `bt_release.rs` `run`: `bluetooth-release` subcommand (ctl `bluetooth_release` → `Cmd::BluetoothRelease`), `parse_mac`; `for_phone`: the phone's `BtReleaseRequest` → BlueZ disconnect → `Cmd::BluetoothReleaseReply`.
 - `unpair.rs` `run`: `unpair` subcommand, best-effort steps (KDE Connect, Tailscale custom device, `screen.json`, Bluetooth bond) + summary.
 - `update.rs`: shared types (`Update`, `Check`, `Failed`), `run` (`update` CLI); `update/listen.rs` `update-listen` = own user unit (checks, schedule, transient `RUN_UNIT`, re-exec; reports to the daemon via ctl `update_report`, `poke` = SIGUSR1); `update/release.rs` manifest `Release` + download/verify/replace; `update/push.rs` ntfy stream. Same setup as fastui's `src/update/`: keep them alike. `.github/workflows/release.yml` + `.github/publish`: push touching `laptop/` → test, build, GitHub release.
-- `logs.rs` `Uploader`/`Reason`/`upload` (journal → S3 bucket) + `sigv4.rs`; `selftest.rs` `run`/`Step`/`render`; `logging.rs` `init`/`Kind`; `config.rs` `Config` (`config.toml`, `deny_unknown_fields`).
+- `logs.rs` `Uploader`/`Reason`/`upload` (journal → S3 bucket), `WarnTrigger` (tracing layer, daemon only), `upload_delay` (limits) + `sigv4.rs`; `selftest.rs` `run`/`Step`/`render`; `logging.rs` `init`/`Kind`; `config.rs` `Config` (`config.toml`, `deny_unknown_fields`).
 - `unit.rs` `sync`/`sync_listener`: installs/updates the shipped systemd user units at daemon start.
 - TRANSITIONAL: `logs::migrate_key_names` (+ `OLD_*_VAR`), `update::called_by_updater`, `update::remove_build_leftovers`, `unit::wait_for_old_updater`.
 - `laptop/dist/`: unit + example config; `laptop/kdeconnect/`: pin, deps, patches, `build`, `kdeconnectd.service`.
@@ -60,7 +60,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Daemon decision/timing**: logic in `logic.rs` (pure, unit test) → wiring in a daemon.rs watcher/flow → `ctx.set` for anything visible. New flow with side effects: `check(ctx, epoch)` between steps.
 - **Menu action / CLI subcommand**: `Command` variant + `name()` + `run` arm in main.rs (actions also in the `action` logging match) → `Action` (+ `label`, `failed`, `MENU`) + `actions::run` arm → README CLI.
 - **Config key**: field + doc comment in `Config` with serde default (`deny_unknown_fields`: removed keys stay as obsolete `IgnoredAny` + `obsolete_keys`) → `dist/config.example.toml` → README.
-- **Log upload trigger**: `Reason` variant + `ALL` (length) + `as_str` → `uploader.trigger(..)`.
+- **Log upload trigger**: a failure worth logs is a `warn!`/`error!`: `logs::WarnTrigger` uploads it (debounce/limits in `logs::upload_delay`). Other event: `Reason` variant + `ALL` (length) + `as_str` → `uploader.trigger(..)`.
 - **Update path** (`update.rs`, `update/`, `build.rs`): keep old installs able to update to the new one; `update.json` keys and the asset name stay; tests in `update/release.rs`.
 
 ## Rules

@@ -21,6 +21,13 @@ const MAX_BODY: usize = 1_000_000;
 const FIRST_SINCE: &str = "-1h";
 /// Triggers within this window become one upload.
 const DEBOUNCE: Duration = Duration::from_secs(5);
+/// Between two counted attempts (everything but periodic and direct ones), failed ones too, like
+/// Fastify's core.
+const MIN_INTERVAL_SECS: u64 = 5 * 60;
+/// Successful counted uploads per rolling 24 h. Failed attempts don't count: offline they would
+/// use up the day, and the first upload once back online would wait for hours.
+const DAILY_CAP: usize = 12;
+const DAY_SECS: u64 = 24 * 3600;
 const PUT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Whole upload incl. journalctl.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,10 +51,13 @@ pub enum Reason {
     KdeRestart,
     /// A CLI/menu action (clip, send, browse, screen) failed.
     ActionFail,
+    /// The daemon logged a WARN or ERROR line (not the uploader's own, else a failed upload causes
+    /// the next one): [`WarnTrigger`].
+    Warn,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 10] = [
+    pub const ALL: [Reason; 11] = [
         Reason::Periodic,
         Reason::LinkOk,
         Reason::LinkFail,
@@ -58,6 +68,7 @@ impl Reason {
         Reason::Selftest,
         Reason::KdeRestart,
         Reason::ActionFail,
+        Reason::Warn,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -72,6 +83,7 @@ impl Reason {
             Reason::Selftest => "selftest",
             Reason::KdeRestart => "kde-restart",
             Reason::ActionFail => "action-fail",
+            Reason::Warn => "warn",
         }
     }
 
@@ -82,6 +94,34 @@ impl Reason {
 
 pub fn env_path() -> PathBuf {
     crate::config::dir().join("logs.env")
+}
+
+/// Times (epoch s) of successful counted uploads in the last 24 h: the cap survives a daemon restart.
+fn recent_path() -> PathBuf {
+    crate::config::state_dir().join("upload-recent")
+}
+
+fn read_recent() -> Vec<u64> {
+    match std::fs::read_to_string(recent_path()) {
+        Ok(s) => s
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            warn!("log upload: read {}: {e}", recent_path().display());
+            Vec::new()
+        }
+    }
+}
+
+fn write_recent(recent: &[u64]) {
+    let text: Vec<_> = recent.iter().map(|t| t.to_string()).collect();
+    let res = std::fs::create_dir_all(crate::config::state_dir())
+        .and_then(|()| std::fs::write(recent_path(), text.join("\n") + "\n"));
+    if let Err(e) = res {
+        warn!("log upload: write {}: {e}", recent_path().display());
+    }
 }
 
 fn cursor_path() -> PathBuf {
@@ -265,12 +305,87 @@ fn kernel() -> String {
         })
 }
 
-/// New journal lines worth a periodic upload: the uploader's own lines (debug level) don't
-/// count, else every upload would cause the next one.
+/// New journal lines worth a periodic upload: any but DEBUG/TRACE (those ride along with the next
+/// upload) and the uploader's own, else every upload would cause the next one. Lines without our
+/// level field (kdeconnectd) count.
 pub fn has_new_lines(journal: &str) -> bool {
-    journal
-        .lines()
-        .any(|l| !l.trim().is_empty() && !l.contains(" workstation_connect::logs: "))
+    journal.lines().any(|l| {
+        let msg = l.split_once("]: ").map_or(l, |(_, m)| m).trim_start();
+        let level = msg.split_whitespace().next().unwrap_or("");
+        !l.trim().is_empty()
+            && !l.contains(" workstation_connect::logs: ")
+            && level != "DEBUG"
+            && level != "TRACE"
+    })
+}
+
+/// What set an upload's delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    Debounce,
+    MinInterval,
+    DailyCap,
+}
+
+impl Wait {
+    fn as_str(self) -> &'static str {
+        match self {
+            Wait::Debounce => "debounce",
+            Wait::MinInterval => "min interval",
+            Wait::DailyCap => "daily cap",
+        }
+    }
+}
+
+/// Periodic uploads have their own clock (and need new lines): not limited, not counted.
+fn counted(reasons: &[Reason]) -> bool {
+    reasons.iter().any(|r| *r != Reason::Periodic)
+}
+
+/// When the pending upload may run. `recent`: epoch s of earlier successful counted uploads;
+/// `last_attempt`: the last counted attempt, failed or not.
+pub fn upload_delay(
+    recent: &[u64],
+    last_attempt: Option<u64>,
+    reasons: &[Reason],
+    now: u64,
+) -> (Duration, Wait) {
+    let mut delay = (DEBOUNCE, Wait::Debounce);
+    if !counted(reasons) {
+        return delay;
+    }
+    let mut recent: Vec<u64> = recent
+        .iter()
+        .copied()
+        .filter(|t| now.saturating_sub(*t) < DAY_SECS)
+        .collect();
+    recent.sort_unstable();
+    let mut later = |until: u64, wait: Wait| {
+        let d = Duration::from_secs(until.saturating_sub(now));
+        if d > delay.0 {
+            delay = (d, wait);
+        }
+    };
+    if let Some(last) = recent.last().copied().max(last_attempt) {
+        later(last + MIN_INTERVAL_SECS, Wait::MinInterval);
+    }
+    if recent.len() >= DAILY_CAP {
+        // Room again once the oldest counted attempt leaves the window.
+        later(recent[recent.len() - DAILY_CAP] + DAY_SECS, Wait::DailyCap);
+    }
+    delay
+}
+
+/// `recent` plus a successful upload at `now`, without entries older than the cap window.
+pub fn record_upload(recent: &[u64], now: u64) -> Vec<u64> {
+    let mut out: Vec<u64> = recent
+        .iter()
+        .copied()
+        .filter(|t| now.saturating_sub(*t) < DAY_SECS)
+        .collect();
+    out.push(now);
+    out.sort_unstable();
+    out
 }
 
 /// laptop/<hostname>/<YYYY-MM-DD>/<HHMMSS>-<reason>.log (UTC)
@@ -606,7 +721,37 @@ enum Job {
     },
 }
 
-/// Daemon side: debounced, one upload at a time, never blocks callers.
+/// The daemon's uploader for [`WarnTrigger`]; unset in other processes (CLI, update unit).
+static WARN_JOBS: std::sync::OnceLock<mpsc::Sender<Job>> = std::sync::OnceLock::new();
+
+/// tracing layer (daemon only): every WARN/ERROR event of our crate, except the uploader's own,
+/// triggers a [`Reason::Warn`] upload. Same target filter as the journal default, so it fires for
+/// lines that end up in the upload.
+pub struct WarnTrigger;
+
+impl WarnTrigger {
+    pub fn wants(level: tracing::Level, target: &str) -> bool {
+        level <= tracing::Level::WARN
+            && (target == "workstation_connect" || target.starts_with("workstation_connect::"))
+            && target != "workstation_connect::logs"
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnTrigger {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let meta = event.metadata();
+        if !Self::wants(*meta.level(), meta.target()) {
+            return;
+        }
+        if let Some(tx) = WARN_JOBS.get() {
+            // Not logged when full: logging from inside the subscriber would recurse, and a full
+            // queue means uploads are pending anyway.
+            let _ = tx.try_send(Job::Trigger(Reason::Warn));
+        }
+    }
+}
+
+/// Daemon side: debounced, limited, one upload at a time, never blocks callers.
 #[derive(Clone)]
 pub struct Uploader {
     tx: mpsc::Sender<Job>,
@@ -616,6 +761,9 @@ impl Uploader {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel(32);
         tokio::spawn(serve(rx).instrument(info_span!("log_upload")));
+        if WARN_JOBS.set(tx.clone()).is_err() {
+            debug!("log upload: warn trigger already wired to an earlier uploader");
+        }
         Self { tx }
     }
 
@@ -631,7 +779,8 @@ impl Uploader {
         }
     }
 
-    /// Upload soon (debounced), also when nothing new happened since the last one (except periodic).
+    /// Upload soon (debounced, limited), also when nothing new happened since the last one
+    /// (except periodic).
     pub fn trigger(&self, reason: Reason) {
         self.queue(Job::Trigger(reason), reason.as_str());
     }
@@ -641,7 +790,8 @@ impl Uploader {
         self.queue(Job::Retry, "retry");
     }
 
-    /// Upload right away with `extra` after the header; returns the object key.
+    /// Upload right away (no debounce, no limits) with `extra` after the header; returns the
+    /// object key.
     pub async fn now(&self, reason: Reason, extra: Option<String>) -> Result<Option<String>> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -688,70 +838,128 @@ async fn attempt(
     }
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn names(reasons: &[Reason]) -> String {
+    reasons
+        .iter()
+        .map(|r| r.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+struct Worker {
+    /// Reasons whose upload hasn't succeeded yet.
+    pending: Vec<Reason>,
+    /// When the pending upload runs (debounce or limits); None = nothing scheduled.
+    due: Option<tokio::time::Instant>,
+    off_logged: bool,
+    /// Last counted attempt (epoch s): the min interval also holds back retries while offline.
+    last_attempt: Option<u64>,
+}
+
+impl Worker {
+    fn schedule(&mut self, cause: &str) {
+        if self.due.is_some() {
+            debug!("log upload: {cause}: joins the scheduled upload");
+            return;
+        }
+        let (delay, wait) =
+            upload_delay(&read_recent(), self.last_attempt, &self.pending, now_secs());
+        debug!(
+            reasons = %names(&self.pending),
+            "log upload: {cause}: upload in {} s ({})",
+            delay.as_secs(),
+            wait.as_str()
+        );
+        self.due = Some(tokio::time::Instant::now() + delay);
+    }
+
+    /// The timer fired. Still limited (a direct upload doesn't count, but the limits may have
+    /// been read before a restart) → wait again.
+    async fn flush(&mut self) {
+        self.due = None;
+        if self.pending.is_empty() {
+            return;
+        }
+        let recent = read_recent();
+        let now = now_secs();
+        if upload_delay(&recent, self.last_attempt, &self.pending, now).1 != Wait::Debounce {
+            return self.schedule("still limited");
+        }
+        let reasons = self.pending.clone();
+        if counted(&reasons) {
+            self.last_attempt = Some(now);
+        }
+        let r = attempt(&reasons, None, &mut self.off_logged).await;
+        if counted(&reasons) && matches!(r, Ok(Some(_))) {
+            write_recent(&record_upload(&recent, now));
+        }
+        match r {
+            Ok(_) => self.pending.retain(|p| !reasons.contains(p)),
+            Err(e) => {
+                warn!(
+                    "log upload ({}): {e:#}; retrying at the next trigger or when the network is back",
+                    names(&reasons)
+                );
+                self.pending.retain(|r| *r != Reason::Periodic);
+            }
+        }
+    }
+
+    async fn now(
+        &mut self,
+        reason: Reason,
+        extra: Option<String>,
+        reply: oneshot::Sender<Result<Option<String>>>,
+    ) {
+        let r = attempt(&[reason], extra.as_deref(), &mut self.off_logged).await;
+        if let Err(e) = &r {
+            warn!("log upload ({}): {e:#}", reason.as_str());
+        }
+        if reply.send(r).is_err() {
+            debug!("log upload ({}): requester gone", reason.as_str());
+        }
+    }
+}
+
 async fn serve(mut rx: mpsc::Receiver<Job>) {
-    // Reasons whose upload hasn't succeeded yet.
-    let mut pending: Vec<Reason> = Vec::new();
-    let mut off_logged = false;
-    while let Some(job) = rx.recv().await {
+    let mut w = Worker {
+        pending: Vec::new(),
+        due: None,
+        off_logged: false,
+        last_attempt: None,
+    };
+    loop {
+        let job = match w.due {
+            Some(at) => match tokio::time::timeout_at(at, rx.recv()).await {
+                Ok(job) => job,
+                Err(_) => {
+                    w.flush().await;
+                    continue;
+                }
+            },
+            None => rx.recv().await,
+        };
+        let Some(job) = job else { break };
         match job {
             Job::Now {
                 reason,
                 extra,
                 reply,
-            } => {
-                let r = attempt(&[reason], extra.as_deref(), &mut off_logged).await;
-                if let Err(e) = &r {
-                    warn!("log upload ({}): {e:#}", reason.as_str());
-                }
-                if reply.send(r).is_err() {
-                    debug!("log upload ({}): requester gone", reason.as_str());
-                }
-                continue;
-            }
-            Job::Retry if pending.is_empty() => {
-                trace!("log upload: retry, nothing pending");
-                continue;
-            }
-            Job::Retry => {}
-            Job::Trigger(r) => merge(&mut pending, r),
-        }
-        // Collect the burst (connect outcome + mode change + …) into one upload.
-        let deadline = tokio::time::Instant::now() + DEBOUNCE;
-        let mut now_jobs = Vec::new();
-        while let Ok(Some(job)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-            match job {
-                Job::Trigger(r) => merge(&mut pending, r),
-                Job::Retry => {}
-                j @ Job::Now { .. } => now_jobs.push(j),
-            }
-        }
-        let names: Vec<_> = pending.iter().map(|r| r.as_str()).collect();
-        debug!(reasons = %names.join(","), "log upload: debounce over, uploading");
-        match attempt(&pending, None, &mut off_logged).await {
-            Ok(_) => pending.clear(),
-            Err(e) => {
-                let names: Vec<_> = pending.iter().map(|r| r.as_str()).collect();
-                warn!(
-                    "log upload ({}): {e:#}; retrying at the next trigger",
-                    names.join(", ")
-                );
-                pending.retain(|r| *r != Reason::Periodic);
-            }
-        }
-        for job in now_jobs {
-            if let Job::Now {
-                reason,
-                extra,
-                reply,
-            } = job
-            {
-                let r = attempt(&[reason], extra.as_deref(), &mut off_logged).await;
-                if let Err(e) = &r {
-                    warn!("log upload ({}): {e:#}", reason.as_str());
-                }
-                if reply.send(r).is_err() {
-                    debug!("log upload ({}): requester gone", reason.as_str());
-                }
+            } => w.now(reason, extra, reply).await,
+            Job::Retry if w.pending.is_empty() => trace!("log upload: retry, nothing pending"),
+            Job::Retry => w.schedule("retry"),
+            // Already waiting for this reason (a burst of warnings): nothing changes, no line per trigger.
+            Job::Trigger(r) if w.due.is_some() && w.pending.contains(&r) => {}
+            Job::Trigger(r) => {
+                merge(&mut w.pending, r);
+                w.schedule(r.as_str());
             }
         }
     }
@@ -833,8 +1041,20 @@ mod tests {
     }
 
     #[test]
-    fn own_lines_are_not_new() {
+    fn own_and_debug_lines_are_not_new() {
         assert!(!has_new_lines(""));
+        assert!(!has_new_lines(
+            "Nov 23 20:45:24.1 host workstation-connect[1]: DEBUG workstation_connect::daemon: tick\n"
+        ));
+        assert!(!has_new_lines(
+            "Nov 23 20:45:24.1 host workstation-connect[1]:  WARN log_upload: workstation_connect::logs: log upload (warn): x\n"
+        ));
+        assert!(has_new_lines(
+            "Nov 23 20:45:24.1 host workstation-connect[1]:  WARN workstation_connect::kde: kdeconnectd hung\n"
+        ));
+        assert!(has_new_lines(
+            "Nov 23 20:45:24.1 host kdeconnectd[2]: some qt line\n"
+        ));
         assert!(!has_new_lines(
             "Nov 23 20:45:24.1 host workstation-connect[1]: DEBUG log_upload: workstation_connect::logs: log upload: x\n"
         ));
@@ -850,6 +1070,62 @@ mod tests {
         assert!(t.ends_with("\nline three\n"), "{t}");
         assert!(!t.contains("two"), "{t}");
         assert!(t.starts_with("[… "), "{t}");
+    }
+
+    #[test]
+    fn delays() {
+        const T: u64 = 1_795_466_724;
+        let w = |recent: &[u64], reasons: &[Reason]| upload_delay(recent, None, reasons, T);
+        assert_eq!(w(&[], &[Reason::Warn]), (DEBOUNCE, Wait::Debounce));
+        assert_eq!(
+            w(&[T - 60], &[Reason::Warn]),
+            (Duration::from_secs(4 * 60), Wait::MinInterval)
+        );
+        assert_eq!(
+            w(&[T - 60], &[Reason::Periodic]),
+            (DEBOUNCE, Wait::Debounce)
+        );
+        assert_eq!(w(&[T - 10 * 60], &[Reason::LinkOk]).0, DEBOUNCE);
+        // Full day: until the oldest one is 24 h old.
+        let full: Vec<u64> = (0..DAILY_CAP as u64)
+            .map(|i| T - DAY_SECS + 3600 * (i + 1))
+            .collect();
+        assert_eq!(
+            w(&full, &[Reason::Start]),
+            (Duration::from_secs(3600), Wait::DailyCap)
+        );
+        let old: Vec<u64> = (0..DAILY_CAP as u64).map(|i| T - DAY_SECS - i).collect();
+        assert_eq!(w(&old, &[Reason::Warn]).0, DEBOUNCE);
+        assert_eq!(record_upload(&old, T), vec![T]);
+        // A failed attempt holds the next one back, but doesn't use up the day.
+        assert_eq!(
+            upload_delay(&[], Some(T - 60), &[Reason::Warn], T),
+            (Duration::from_secs(4 * 60), Wait::MinInterval)
+        );
+        assert_eq!(
+            upload_delay(&[T - 240], Some(T - 3600), &[Reason::Warn], T).0,
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn warn_trigger_skips_own_and_foreign_lines() {
+        use tracing::Level;
+        assert!(WarnTrigger::wants(
+            Level::WARN,
+            "workstation_connect::daemon"
+        ));
+        assert!(WarnTrigger::wants(Level::ERROR, "workstation_connect"));
+        assert!(!WarnTrigger::wants(
+            Level::INFO,
+            "workstation_connect::daemon"
+        ));
+        assert!(!WarnTrigger::wants(
+            Level::WARN,
+            "workstation_connect::logs"
+        ));
+        assert!(!WarnTrigger::wants(Level::WARN, "zbus::connection"));
+        assert!(!WarnTrigger::wants(Level::WARN, "workstation_connectx"));
     }
 
     #[test]
