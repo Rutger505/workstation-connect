@@ -122,19 +122,8 @@ async fn daemon_steps(req: Value) -> Vec<Step> {
     }
 }
 
-async fn nm_has_connection(name: &str) -> Result<bool> {
-    let out = Command::new("nmcli")
-        .args(["-t", "-f", "NAME", "connection", "show"])
-        .output()
-        .await?;
-    if !out.status.success() {
-        bail!("nmcli: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    // -t escapes ':' and '\' in names.
-    let esc = name.replace('\\', "\\\\").replace(':', "\\:");
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|l| l == esc))
+async fn hotspot_known(ssid: &str) -> Result<bool> {
+    crate::net::Net::new().await?.is_known(ssid).await
 }
 
 async fn section_basics(
@@ -206,17 +195,21 @@ async fn section_basics(
                 ),
             ));
             let t = Instant::now();
-            steps.push(match nm_has_connection(&c.hotspot_connection).await {
-                Ok(true) => Step::pass("hotspot connection in NM", Some(t), &c.hotspot_connection),
-                Ok(false) => Step::fail(
-                    "hotspot connection in NM",
-                    Some(t),
-                    format!(
-                        "no NetworkManager connection {:?} (README: Setup)",
-                        c.hotspot_connection
+            steps.push(if crate::net::is_laptop() {
+                match hotspot_known(&c.hotspot_connection).await {
+                    Ok(true) => Step::pass("hotspot saved in iwd", Some(t), &c.hotspot_connection),
+                    Ok(false) => Step::fail(
+                        "hotspot saved in iwd",
+                        Some(t),
+                        format!(
+                            "iwd doesn't know {:?} (README: Setup)",
+                            c.hotspot_connection
+                        ),
                     ),
-                ),
-                Err(e) => Step::fail("hotspot connection in NM", Some(t), format!("{e:#}")),
+                    Err(e) => Step::fail("hotspot saved in iwd", Some(t), format!("{e:#}")),
+                }
+            } else {
+                Step::skip("hotspot saved in iwd", "no battery: never uses the hotspot")
             });
         }
         None => steps.push(Step::fail("config", None, cfg_err)),
@@ -678,7 +671,9 @@ pub async fn run(no_hotspot: bool, no_send: bool) -> Result<()> {
                 println!("not handed to Rocky: {e:#}");
                 match &key {
                     Some(k) => {
-                        println!("the report is still in the bucket: s3://workstation-connect-logs/{k}")
+                        println!(
+                            "the report is still in the bucket: s3://workstation-connect-logs/{k}"
+                        )
                     }
                     None => println!("the report above was not uploaded either"),
                 }
@@ -815,7 +810,10 @@ mod tests {
     #[test]
     fn parses_thread_id() {
         assert_eq!(thread_id("4eff253f-0d9c\n"), Some("4eff253f-0d9c"));
-        assert_eq!(thread_id("warming up\n4eff253f-0d9c\n\n"), Some("4eff253f-0d9c"));
+        assert_eq!(
+            thread_id("warming up\n4eff253f-0d9c\n\n"),
+            Some("4eff253f-0d9c")
+        );
         assert_eq!(thread_id(""), None);
         assert_eq!(thread_id("Thread failed to start"), None);
     }
@@ -823,7 +821,10 @@ mod tests {
     #[test]
     fn parses_thread_link() {
         let show = r#"{"thread":{"threadId":"t1","link":"https://app.t3.codes/threads/env/t1"},"error":null}"#;
-        assert_eq!(link_of(show).as_deref(), Some("https://app.t3.codes/threads/env/t1"));
+        assert_eq!(
+            link_of(show).as_deref(),
+            Some("https://app.t3.codes/threads/env/t1")
+        );
         assert_eq!(link_of(r#"{"thread":{"threadId":"t1"}}"#), None);
         assert_eq!(link_of("not json"), None);
     }

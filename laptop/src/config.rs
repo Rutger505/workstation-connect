@@ -10,7 +10,7 @@ use tracing::debug;
 pub struct Config {
     /// Phone's Bluetooth identity address (bluetoothctl devices), e.g. "AA:BB:CC:DD:EE:FF".
     pub phone: String,
-    /// NetworkManager connection for the phone's Wi-Fi hotspot.
+    /// SSID of the phone's Wi-Fi hotspot, saved in iwd.
     pub hotspot_connection: String,
     /// Obsolete (Bluetooth tethering is gone): accepted so old configs still load, ignored.
     #[serde(default)]
@@ -18,7 +18,7 @@ pub struct Config {
     /// Obsolete (the hotspot is always used): accepted so old configs still load, ignored.
     #[serde(default)]
     hotspot: Option<IgnoredAny>,
-    /// Seconds offline before asking the phone while a saved Wi-Fi network is in range (NM's
+    /// Seconds offline before asking the phone while a saved Wi-Fi network is in range (iwd's
     /// chance to join it). None in range: the phone is asked right away.
     #[serde(default = "default_offline_secs")]
     pub offline_secs: u64,

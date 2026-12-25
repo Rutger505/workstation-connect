@@ -296,7 +296,8 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
     let problem = phone.and_then(|p| p["problem"].as_str());
     let ts_paused = daemon.is_some_and(|v| v["tailscale"]["phone_paused"] == true);
     let kde_hung = daemon.is_some_and(|v| v["kde_health"]["state"] == "hung");
-    let warning = problem.is_some() || ts_paused || kde_down || kde_hung;
+    let wifi_error = daemon.and_then(|v| v["wifi_error"].as_str());
+    let warning = problem.is_some() || ts_paused || kde_down || kde_hung || wifi_error.is_some();
     if warning {
         text.push_str(" 󰀦");
     }
@@ -330,6 +331,9 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
         ),
         Some(p) => tip.push(format!("bluetooth: {p}")),
         None => {}
+    }
+    if let Some(e) = wifi_error {
+        tip.push(format!("auto hotspot can't work: {e}"));
     }
     if bt && state.is_some_and(|s| s["shizuku"] == false) {
         tip.push("Shizuku not running on phone".into());
@@ -429,6 +433,9 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
             _ => "service-missing",
         });
     }
+    if wifi_error.is_some() {
+        classes.push("wifi-error");
+    }
     if ts_paused {
         classes.push("tailscale-paused");
     }
@@ -491,6 +498,18 @@ mod tests {
         assert_eq!(w["text"], "󰄜 󰂉 55%");
         assert_eq!(w["class"], "idle");
         assert!(!w["tooltip"].as_str().unwrap().contains("update"));
+    }
+
+    #[test]
+    fn flags_wifi_error() {
+        let mut v = json!({"mode": "idle", "phone": {"connected": true}, "wifi_error": null});
+        let ok = format_waybar(Some(&v), &KdeView::Unknown, false);
+        assert_eq!(ok["class"], "idle");
+        v["wifi_error"] = json!("iwd isn't running");
+        let w = format_waybar(Some(&v), &KdeView::Unknown, false);
+        assert_eq!(w["class"], json!(["idle", "warning", "wifi-error"]));
+        assert!(w["text"].as_str().unwrap().contains("󰀦"));
+        assert!(w["tooltip"].as_str().unwrap().contains("iwd isn't running"));
     }
 
     #[test]

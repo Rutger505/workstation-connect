@@ -5,7 +5,7 @@ Phone ↔ laptop link for a Pixel 9 and an Arch/Hyprland laptop.
 - Phone app: [Rutger505/workstation-connect-android](https://github.com/Rutger505/workstation-connect-android),
   a KDE Connect Android fork (GPL) with its own home screen, auto hotspot (Bluetooth RFCOMM server +
   Shizuku tethering) and a trackpad with volume keys as mouse buttons plus a keyboard button (phone keyboard types into the focused laptop field).
-- `laptop/`: `workstation-connect`, Rust daemon (NetworkManager watch, Bluetooth trigger) + CLI + waybar module +
+- `laptop/`: `workstation-connect`, Rust daemon (Wi-Fi through iwd, Bluetooth trigger) + CLI + waybar module +
   action menu. Uses headless `kdeconnectd` over D-Bus as the engine for notifications, clipboard,
   files and pairing.
 - `spike/`: phase 0 experiments (tethering via Shizuku, timing script).
@@ -13,18 +13,23 @@ Phone ↔ laptop link for a Pixel 9 and an Arch/Hyprland laptop.
 ## How it works
 
 1. Laptop has no internet (no Wi-Fi, or Wi-Fi with captive portal/no internet). Wi-Fi scan: no saved
-   network in range → ask the phone at once; else NetworkManager gets `offline_secs` (15 s).
-   Internet = NetworkManager connectivity full, or a default route via an interface NM doesn't
-   manage (e.g. wired via systemd-networkd). Never asks without an NM-managed Wi-Fi device (wired
-   desktop; a USB dongle plugged in later counts) or while `hotspot_connection` doesn't exist in NM
-   (warned once, re-checked every 30 s while offline).
-   No NetworkManager at all since the daemon started: auto hotspot off, not an error (looked for every
-   10 s); one that goes away later is an error.
+   network in range → ask the phone at once; else iwd gets `offline_secs` (15 s) to join it.
+   Wi-Fi = iwd (D-Bus `net.connman.iwd`) with systemd-networkd for DHCP; nothing else is supported.
+   Internet = a default route, and one of `http://ping.archlinux.org/nm-check.txt` and
+   `http://connectivitycheck.gstatic.com/generate_204` answers as it should (a portal answers something
+   else). Checked when the default routes or the Wi-Fi change and after resume, every 5 min while it
+   works (one failure doesn't count, the next one 2 s later does), after 2 s doubling up to 30 s while it doesn't.
+   Never asks: without a system battery (a desktop is wired; logged at start), without a Wi-Fi device in
+   iwd, while `hotspot_connection` isn't saved in iwd (warned once, re-checked every 30 s while offline),
+   or while a cable without internet goes before Wi-Fi (lower route metric: the hotspot would get no traffic).
+   iwd not running, hanging or refusing access: status `wifi_error`, waybar `󰀦` + class `wifi-error`, also while online.
 2. Daemon sends "on" over Bluetooth; the phone starts its Wi-Fi hotspot. The daemon waits (≤10 s) for the
-   phone's hotspot flag and joins `hotspot_connection` (rescans + retries, ~45 s total). No hotspot:
-   phone off, 60 s cooldown, try again. Bluetooth tethering is gone (BT PAN on the MT7921 had 2-60 s
+   phone's hotspot flag, then scans until iwd sees `hotspot_connection` and connects (retries, ~45 s
+   total); a Wi-Fi without internet stays connected until that moment. A Wi-Fi with internet that came
+   up meanwhile wins: phone off. No hotspot: phone off, 60 s cooldown, try again. Bluetooth tethering is gone (BT PAN on the MT7921 had 2-60 s
    RTT): the hotspot is the only way online, Bluetooth only carries on/off and state.
-3. Hotspot connection drops: phone off, back to step 1.
+3. Hotspot connection drops: iwd gets 5 s to rejoin it (not when the phone says it's off or iwd took
+   another network), then phone off, back to step 1.
 4. Every 60 s the laptop checks for a saved Wi-Fi in range. Each one gets one try per session; if it
    has internet the phone is turned off, otherwise back to the hotspot.
 5. Suspend or pause (menu): phone off. Laptop gone for 3 min (Bluetooth link lost): the phone turns
@@ -151,12 +156,10 @@ cp laptop/dist/workstation-connect.service ~/.config/systemd/user/
 # pair the phone once via normal Bluetooth (desktop Bluetooth menu, or phone: Settings → Connected
 # devices → Pair new device; bluetoothctl pair <phone MAC> works too). No BlueZ config changes needed.
 
-# hotspot connection (config: hotspot_connection, required): turn the hotspot on by hand once
+# hotspot (config: hotspot_connection = its SSID, required): turn the hotspot on by hand once
 # (app: "Nu aanzetten"), then
-nmcli device wifi connect "<SSID>" password "<password>" name "Pixel 9 hotspot"
-nmcli connection modify "Pixel 9 hotspot" connection.autoconnect no 802-11-wireless.hidden yes  # daemon sets hidden itself too: probes the SSID, no waiting for a scan
-# Old configs: `bt_connection` and `hotspot` are obsolete, ignored (daemon logs a warning); remove
-# them, and the old Bluetooth PAN connection: nmcli connection delete "Pixel 9 BT"
+iwctl station <wlan> connect "<SSID>"   # saves it in iwd; the daemon runs as your user, who must be in group wheel or network
+# Old configs: `bt_connection` and `hotspot` are obsolete, ignored (daemon logs a warning): remove them
 
 # trackpad: kdeconnectd injects input via the RemoteDesktop portal, which xdg-desktop-portal-hyprland
 # lacks. Route it to luminous and whitelist only KDE Connect, so it skips luminous' permission
@@ -273,12 +276,12 @@ or its `bluetooth` link provider is off (pause); at most one per 30 s.
 **Selftest**: `workstation-connect selftest [--no-hotspot] [--no-send]` prints PASS/FAIL/SKIP per step with
 timings (exit code 1 on any FAIL):
 - a. versions (CLI, daemon, phone app protocol), daemon reachable, up to date, config,
-  `hotspot_connection` in NetworkManager, `logs.env`.
+  `hotspot_connection` saved in iwd (laptop), `logs.env`.
 - b. phone link (in the daemon): connects now if needed (timed), ping round trip over RFCOMM, phone
   state (battery, signal, Shizuku, hotspot flags).
 - c. hotspot (in the daemon, auto logic on hold, mode `selftest`, waybar class `activating`; ≤60 s +
-  restore): phone on → hotspot flag → join `hotspot_connection` → GET
-  `http://ping.archlinux.org/nm-check.txt` → phone off → previous Wi-Fi back (also on error/timeout).
+  restore; skipped on a desktop): phone on → hotspot flag → join `hotspot_connection` → internet
+  check (How it works, 1) → phone off → previous Wi-Fi back (also on error/timeout).
   Already on the hotspot: left on.
 - d. KDE Connect: kdeconnectd answers (hung: FAIL, rest skipped), logging drop-in, kdeconnectd on D-Bus, phone device, paired, reachable + link types, key plugins
   (mousepad, notifications, sendnotifications, clipboard, ping; no remotekeyboard/remotecontrol: app drops those receivers),
@@ -304,7 +307,7 @@ errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) a
 `update` (only when outdated: `installed`, `latest`, `state` = `available | updating | failed`) and
 `update_check` (last finished check: `at` unix seconds, `outcome` = `up_to_date | outdated | failed`,
 `latest` release version, `error`; null before the first check or with an unknown build commit),
-`kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
+`wifi_error` (why iwd can't be used, null when it can; laptop only), `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
 
 CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | bluetooth-release <MAC> | setup | unpair [--keep-bluetooth] | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
 - `unpair`: forgets the phone on the laptop, each step best-effort, summary per step (`OK`/`SKIP`/`FAIL`),
@@ -379,12 +382,15 @@ cd laptop && cargo test && cargo build --release
 ```
 Real scrcpy (installed) against the fake phone, checks its adb usage still matches the shim:
 `WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test real_scrcpy -- --ignored`.
+`src/net.rs` against a real iwd on simulated radios (two access points, captive portal; own network
+namespaces and D-Bus, needs sudo; packages in the script's header), from `laptop/`:
+`test/iwd-rig "$(ls -t $PWD/target/debug/deps/workstation_connect-* | grep -v '\.' | head -1)" real_iwd --ignored --nocapture`.
 Phone: see `WORKSTATION-CONNECT.md` in the app repo.
 
 ## Phase 0 spike
 
 `spike/hotspot`: minimal app that starts tethering via Shizuku and logs timings.
-`spike/measure <nm-connection>`: time to link, time to internet, download speed.
+`spike/measure <nm-connection>` (NetworkManager, from before iwd): time to link, time to internet, download speed.
 
 **kdeconnect patch** (`laptop/kdeconnect/`): stock kdeconnectd runs a Bluetooth inquiry + SDP
 paging every 30 s even while the phone is linked over BT; on the MT7921 that steals radio time

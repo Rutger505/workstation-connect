@@ -9,10 +9,11 @@ Phone app: Rutger505/workstation-connect-android (KDE Connect fork, its own AGEN
 ```bash
 cd laptop
 cargo clippy -q --all-targets --message-format=short --color=never   # must be clean
-cargo test -q                          # inline #[cfg(test)] modules, no phone/NM/BT needed
+cargo test -q                          # inline #[cfg(test)] modules, no phone/iwd/BT needed
 cargo test -q logic::                  # one module or name substring
 cargo build -q --release --message-format=short --color=never
 WSC_TEST_BIN=$PWD/target/release/workstation-connect cargo test -q real_scrcpy -- --ignored   # real scrcpy vs fake phone
+test/iwd-rig "$(ls -t $PWD/target/debug/deps/workstation_connect-* | grep -v '\.' | head -1)" real_iwd --ignored --nocapture   # net.rs vs real iwd (hwsim, ~1 min, sudo)
 bash -n kdeconnect/build               # after editing the kdeconnect build script
 ```
 
@@ -22,10 +23,10 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 
 - `main.rs`: clap `Command` → module; `adb` argv0 / hidden `adb-shim` dispatched before clap. `build.rs`: `WORKSTATION_CONNECT_COMMIT`, version `v<n>` = first-parent commits touching `laptop/` since `VERSION_BASE`.
 - `daemon.rs`: `Ctx` (watch channels `status`/`paused`/`hold`/`resumes`, `epoch`, uploader, pokes), `Status`/`Mode`, main loop `idle` → `activate` → `on_phone` → cooldown; watcher tasks spawned in `run`; ctl socket `serve_socket`/`client` (text `status|watch|check|pause|resume|toggle`, JSON `CtlReq`), selftest steps run here.
-- `logic.rs`: pure decisions (`OfflineTimer`, `HotspotGate`, `KdeWatchdog`, `BtAdapterWatch`, timing consts), unit-tested.
+- `logic.rs`: pure decisions (`OfflineTimer`, `HotspotGate`, `InternetCheck`, `KdeWatchdog`, `BtAdapterWatch`, timing consts), unit-tested.
 - `phone.rs` `Phone`: RFCOMM link actor (`Link`, `LinkEvent`, `send`, `ping`, `screen_session`, `bluetooth_release`; typed replies via `Pending` slots); `sdp.rs` own SDP lookup; `btsock.rs` `settled`.
 - `proto.rs`: `Cmd`, `Decoder`, `Frame`, `PhoneState`, `ScreenReply`, `BtReleaseReply`, `*_VERSION` gates. Twin: app `workstation-connect/java/com/rutger/workstationconnect/Proto.kt`.
-- `net.rs` `Nm`: NetworkManager over zbus (`Snapshot`), actions via nmcli (`up`, `down`, `ensure_hidden`, `known_wifi_in_range`).
+- `net.rs` `Net`: iwd over zbus: `wifi` (`Wifi`/`Station`), `known_wifi`, `is_known`, `join`, `scan`; `internet`/`online` (`default_routes` + `probe`, timing in `logic::InternetCheck`); `is_laptop`. `test/iwd-rig`: real iwd + two hwsim access points for `real_iwd` or any command.
 - `kde.rs` `Kde`: kdeconnectd D-Bus calls, `UNIT`, `pause_sync` + `PROVIDER_LOCK`, `systemctl`. `kdebuild.rs`: our kdeconnect build, recipe `laptop/kdeconnect/*` embedded via `FILES`, auto-rebuild unit `BUILD_UNIT`.
 - `tailscale.rs`: Tailscale IP checks, managed custom-device entry (`merge`, `without`, `load_managed`/`save_managed`/`forget_managed`; daemon manages it only while KDE Connect has a paired phone).
 - `ctl.rs`: socket client `request`, `waybar` (re-reads KDE Connect on `Kde::phone_changes` signals, 120 s fallback; polling every 5 s cost battery) + pure `format_waybar` (shared by waybar and workstation's quickshell bar via its `workstation-connect-status`). `actions.rs`: `Action`, `menu`, `run` (clip/send/browse/screen), `setup`, `report` (failure → notification + upload). `clip.rs`: clipboard type → `Kind` (what the phone can receive).
@@ -40,7 +41,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 
 ## Data flow
 
-- Offline: `Nm::snapshot` → `idle` (`OfflineTimer`, `HotspotGate`) → `activate` (`Cmd::On`, `net::up` hotspot) → `on_phone` (watch link, try known Wi-Fi) → error: `Cmd::Off` + 60 s cooldown.
+- Offline: `Net::wifi` + `Net::online` → `idle` (`OfflineTimer`, `hotspot_block`) → `activate` (`Cmd::On`, `Net::join` hotspot) → `on_phone` (watch link, try known Wi-Fi) → error: `Cmd::Off` + 60 s cooldown.
 - Pause/sleep/selftest bump `epoch`; flows call `check(ctx, epoch)` between steps → `Aborted` (logged, not a failure).
 - Phone frames: `Phone` actor → `watch<Link>` → `ctx.set(status)`; every state lands in the one `Status` → socket → `waybar`/`menu`/`status`/selftest.
 - KDE Connect: `kde_watch`/`kde_watchdog`/`bt_adapter_watch` probe and restart kdeconnectd; `tailscale_watch` exchanges IPs (`Cmd::TailscaleAddr` ↔ `PhoneState.tailscale`) into `customDevices`; `wifi_guard` → `Cmd::NetChanged`.
@@ -69,14 +70,15 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Logging**: every change ships with `tracing` lines (setup `logging.rs`, config `log_level`/RUST_LOG): state changes `info`, decisions/skips/timings `debug`, failures `warn`/`error` with context (`{e:#}`), no silently swallowed errors, changes not repeats in loops. Never secrets or content (clipboard, notifications, keys, screen session key).
 - **Protocol**: README + `proto.rs` + `Proto.kt` together, `screenwire.rs` ↔ `ScreenWire.kt` likewise (README test vector asserted on both sides); bump `VERSION` in `Proto.kt` (phone reports it). Cmds 2/4 and flag 2 retired: never reuse.
 - Name: always `workstation-connect`, never `wsconnect` (code, env vars, files, bucket). Left on purpose: `spike/` (history), the old key names in `logs.rs` (TRANSITIONAL).
-- Laptop install for real: Rutger505/workstation optional group `workstation-connect` (`install/optional/workstation-connect{,.arch,.fedora}.sh`: release binary, unit, config, portal, Tailscale + ufw). Pairing, nmcli hotspot connection, `workstation-connect setup` stay manual.
+- Laptop install for real: Rutger505/workstation optional group `workstation-connect` (`install/optional/workstation-connect{,.arch,.fedora}.sh`: release binary, unit, config, portal, Tailscale + ufw). Pairing, joining the hotspot once, `workstation-connect setup` stay manual.
 - **Docs**: behaviour change → README. Moving/renaming a module, file or key type → update the Map/Recipes here in the same change.
 - Text (UI, docs, commits) English.
 
 ## Design decisions (Rutger)
 
 - Own UI on everything; KDE Connect (headless kdeconnectd / the fork) only as engine. Reused as is: scrcpy (phone screen), Firefox Sync (tabs).
-- Trigger: no known Wi-Fi in range OR Wi-Fi without internet (captive portal). Off on known Wi-Fi with internet, suspend, pause. Never asks for the hotspot without a Wi-Fi device / hotspot connection (wired desktop).
+- Network = iwd + systemd-networkd only (2026-12-25), his setup: no NetworkManager, no backend abstraction or fallback.
+- Trigger: no known Wi-Fi in range OR Wi-Fi without internet (captive portal). Off on known Wi-Fi with internet, suspend, pause. Never asks for the hotspot on a desktop (no system battery, like workstation's `workstation-machine`).
 - Must work without a shared LAN (eduroam client isolation, train without Wi-Fi). Bluetooth = control channel only, never data.
 - **Hotspot only** (2026-11-23): BT PAN on the laptop's MT7921 unusable (phone-gateway RTT 2-60 s, Wi-Fi off 2-6 s, NETDEV WATCHDOG tx timeouts). Want BT tethering back: git history (c150355 era) + newer kernel/firmware or a USB BT dongle.
 - Switch networks exactly once, never flap: each saved Wi-Fi one try per session, `ignore_ssids` for train Wi-Fi. Open connections drop + reconnect: accepted.
@@ -87,7 +89,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 
 - Unit tests per module; pure logic in `logic.rs`, `format_waybar`, `adb_shim::answer`, parsers. Screen route e2e: `screen_session.rs` tests against `fake_phone` (TCP); `real_scrcpy` (ignored) with installed scrcpy: bump its fake adb command list on every scrcpy upgrade.
 - Hardware (laptop BT, hotspot flow, trackpad, typing): Rutger. Logs land in the bucket (`logs.rs`); `workstation-connect selftest` = his report.
-- Status: protocol v6/v7/v8 (+ Shizuku `screen` route) and v10 (phone takes a Bluetooth device) untested on hardware; v9 Bluetooth release works (2026-12-22). Phone typing works (2026-12-07). v5 RFCOMM link untested since `btsock::settled` (e166f98). Auto hotspot flow untested since BT tethering was dropped. Laptop: Acer A715-42G, MT7921; also Rutger's desktop (workstation, Realtek USB BT).
+- Status: protocol v6/v7/v8 (+ Shizuku `screen` route) and v10 (phone takes a Bluetooth device) untested on hardware; v9 Bluetooth release works (2026-12-22). Phone typing works (2026-12-07). v5 RFCOMM link untested since `btsock::settled` (e166f98). Auto hotspot flow on iwd (2026-12-25) untested on hardware, `net.rs` and the way back to known Wi-Fi tested with `test/iwd-rig`. Laptop: Acer A715-42G, MT7921; also Rutger's desktop (workstation, Realtek USB BT).
 
 ## Pitfalls
 
@@ -102,8 +104,10 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - `NetChanged` (cmd 3) exists because a dead TCP KDE Connect link stays "connected" ~15 min after the laptop leaves a Wi-Fi.
 - kdeconnectd aborts (core dump) without a display, and any D-Bus call activates it: unit has `Requisite=graphical-session.target`, `kde.rs` returns `NoSession` first (normal state: `info`/`debug`, never warn). The daemon runs before/without the session.
 - udev renames `bnep0` (e.g. `enp5s0f3u4`): never match a PAN iface by name.
-- Captive-portal Wi-Fi is downed first, else it keeps the default route.
-- Hotspot connection is set `802-11-wireless.hidden yes` by the daemon: NM probes the SSID instead of waiting for a scan.
+- iwd `Station.Disconnect` turns its autoconnect off until the next successful connect: never call it, `Network.Connect` leaves the current network itself (also a captive portal).
+- iwd's station path and interface name change over a resume (`wlan4`): `Net::station` looks them up again, never keep them elsewhere.
+- iwd's `ConnectHiddenNetwork` refuses saved networks (`AlreadyProvisioned`) and `Connect` needs the network in the scan results: `Net::join` scans until it's listed (per band, so before the scan ends). Networks that are gone stay listed ~30 s.
+- iwd joins the hotspot by itself too when it's on: `idle` takes over then. networkd's `OnlineState` says nothing about internet.
 - Trackpad on Hyprland: xdph has no RemoteDesktop portal → luminous for RemoteDesktop only, whitelist only `org.kde.kdeconnect.daemon` (never `remote_permission_check = false`); kdeconnectd must run in `app-org.kde.kdeconnect.daemon@workstationconnect.service` (`kde::UNIT`; instance alnum only: xdg-desktop-portal regex `@[[:alnum:]]*`, a `-` folds into the id → empty id; own build's unit + D-Bus activation, `laptop/kdeconnect/build`; `PartOf=workstation-connect.service`), never bare/exec-once, else empty app ID and a hanging session. The portal also drops that id unless `org.kde.kdeconnect.daemon.desktop` is in its XDG_DATA_DIRS: build links it into ~/.local/share/applications (empty id = luminous asks every session, AlwaysAllow greyed out).
 - Phone typing: kdeconnectd sends text as keysyms; over EIS (luminous ≥0.1.15) upstream drops the modifier (`@` typed `2`): `mousepad-eis-modifiers.patch` holds Shift/AltGr. Chars not on the active layout (é on plain `us`, emoji) are dropped; no fix laptop-side.
 - Bluetooth `DeviceLink`s live on the BT provider's worker thread, `Device` on main: upstream removes a link via queued `destroyed` → sends in between hit freed memory (suspend segfault, #9). `device-link-teardown.patch`: link emits `aboutToBeDestroyed` (direct) from its destructor, `Device` drops it under `m_linksLock`. New link types on other threads must emit it too.

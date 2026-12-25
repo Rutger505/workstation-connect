@@ -2,7 +2,7 @@
 
 # Phone's Bluetooth address: bluetoothctl devices
 phone = "AA:BB:CC:DD:EE:FF"
-# NetworkManager connection for the phone's Wi-Fi hotspot (nmcli -f NAME,TYPE connection show), required
+# SSID of the phone's Wi-Fi hotspot, saved in iwd (iwctl known-networks list), required
 hotspot_connection = "Pixel 9 hotspot"
 # Seconds without internet before the phone is asked while a saved Wi-Fi is in range (none: at once)
 offline_secs = 15

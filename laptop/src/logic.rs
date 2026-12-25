@@ -1,15 +1,15 @@
-//! Pure decision helpers, unit-tested without NetworkManager or Bluetooth.
+//! Pure decision helpers, unit-tested without iwd or Bluetooth.
 
 use std::time::{Duration, Instant};
 
-/// NM may sit in "connecting" forever (eduroam auth loop); after this we stop waiting for it.
+/// Wi-Fi may sit in "connecting" forever (eduroam auth loop, no DHCP); after this we stop waiting.
 pub const MAX_CONNECTING: Duration = Duration::from_secs(30);
 
 /// Between Wi-Fi scan attempts while the first scan of an offline spell keeps failing.
 pub const SCAN_RETRY: Duration = Duration::from_secs(3);
 
 /// Tracks how long the laptop has been without internet, and whether a saved Wi-Fi network is in
-/// range for NetworkManager to join. None in range: no point waiting, ask the phone right away.
+/// range for iwd to join. None in range: no point waiting, ask the phone right away.
 #[derive(Debug, Default)]
 pub struct OfflineTimer {
     since: Option<Instant>,
@@ -35,7 +35,7 @@ impl OfflineTimer {
         if self.known_in_range == Some(false) {
             return true;
         }
-        // Known network in range (or scan failed): give NM its chance first.
+        // Known network in range (or scan failed): give iwd its chance first.
         let offline = now - since;
         offline >= threshold && (!connecting || offline >= MAX_CONNECTING)
     }
@@ -65,101 +65,100 @@ impl OfflineTimer {
     }
 }
 
-/// While offline-triggered, re-check that the hotspot NM connection exists at most this often.
-pub const HOTSPOT_CONN_RECHECK: Duration = Duration::from_secs(30);
+/// While offline-triggered, re-check that iwd knows the hotspot at most this often.
+pub const HOTSPOT_RECHECK: Duration = Duration::from_secs(30);
 
-/// Why the phone's hotspot can't be used on this machine: never ask the phone then.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HotspotBlock {
-    /// NM manages no Wi-Fi device (wired desktop, Wi-Fi left to iwd).
-    NoWifiDevice,
-    /// The `hotspot_connection` NM profile doesn't exist.
-    NoConnection,
-}
-
-/// Can the hotspot be used at all? Lives across offline spells, so changes log once.
+/// Has iwd the phone's hotspot saved? Without it the phone is never asked. Lives across offline
+/// spells, so changes log once.
 #[derive(Debug, Default)]
 pub struct HotspotGate {
-    wifi_device: Option<bool>,
-    /// Hotspot connection exists; None = unknown (not checked, or the check failed).
-    conn: Option<bool>,
+    /// None = unknown (not checked, or the check failed): not a block.
+    known: Option<bool>,
     checked_at: Option<Instant>,
 }
 
 impl HotspotGate {
-    /// Records Wi-Fi device presence; returns it when worth logging: a change, or absent at the
-    /// first observation (present at start is the normal case).
-    pub fn wifi_device(&mut self, present: bool) -> Option<bool> {
-        let prev = self.wifi_device.replace(present);
-        match prev {
-            None => (!present).then_some(false),
-            Some(p) => (p != present).then_some(present),
-        }
+    /// Rate-limited; also re-checks a known one, it may have been forgotten.
+    pub fn needs_check(&self, now: Instant) -> bool {
+        self.checked_at.is_none_or(|t| now - t >= HOTSPOT_RECHECK)
     }
 
-    /// Check the hotspot connection now (rate-limited; also re-checks one that existed, it may
-    /// have been deleted).
-    pub fn needs_conn_check(&self, now: Instant) -> bool {
-        self.checked_at
-            .is_none_or(|t| now - t >= HOTSPOT_CONN_RECHECK)
-    }
-
-    /// `Some(exists)`, or None when the check failed (unknown: not a block). Returns the new
-    /// known state when it changed (log it then).
-    pub fn conn_checked(&mut self, exists: Option<bool>, now: Instant) -> Option<bool> {
+    /// `known` is None when the check failed. Returns the new state when it changed (log it then).
+    pub fn checked(&mut self, known: Option<bool>, now: Instant) -> Option<bool> {
         self.checked_at = Some(now);
-        let exists = exists?;
-        (self.conn.replace(exists) != Some(exists)).then_some(exists)
+        let known = known?;
+        (self.known.replace(known) != Some(known)).then_some(known)
     }
 
-    /// The block for asking the phone right now; Wi-Fi device first (no connection check needed).
-    pub fn block(&self) -> Option<HotspotBlock> {
-        if self.wifi_device == Some(false) {
-            Some(HotspotBlock::NoWifiDevice)
-        } else if self.conn == Some(false) {
-            Some(HotspotBlock::NoConnection)
-        } else {
-            None
-        }
+    pub fn blocked(&self) -> bool {
+        self.known == Some(false)
     }
 }
 
-/// Look for a missing NetworkManager this often.
-pub const NM_RECHECK: Duration = Duration::from_secs(10);
+/// Internet that works is checked again this often (a captive portal session may end).
+pub const INTERNET_RECHECK: Duration = Duration::from_secs(300);
+/// Without internet: the first retry, doubling up to the maximum.
+pub const INTERNET_RETRY: Duration = Duration::from_secs(2);
+pub const INTERNET_RETRY_MAX: Duration = Duration::from_secs(30);
 
-/// NetworkManager missing since the daemon started is a normal setup (wired desktop on
-/// systemd-networkd); one that was there and went away is an error.
+/// When to check for internet and what the outcomes mean. `P` = the default routes: other routes
+/// are another uplink, so the old answer is void. Without routes there is nothing to check.
 #[derive(Debug, Default)]
-pub struct NmPresence {
-    seen: bool,
-    missing_at: Option<Instant>,
+pub struct InternetCheck<P> {
+    path: P,
+    online: Option<bool>,
+    checked_at: Option<Instant>,
+    failures: u32,
 }
 
-impl NmPresence {
-    /// True while the last look found none and the next one isn't due.
-    pub fn skip(&self, now: Instant) -> bool {
-        self.missing_at.is_some_and(|t| now - t < NM_RECHECK)
+impl<P: Default + Clone + PartialEq> InternetCheck<P> {
+    /// Returns true when the path is a new one.
+    pub fn path(&mut self, path: &P) -> bool {
+        let new = self.path != *path;
+        if new {
+            self.reset();
+            self.path = path.clone();
+        }
+        new
     }
 
-    /// NetworkManager answered. True when it was missing before (log it then).
-    pub fn present(&mut self) -> bool {
-        self.seen = true;
-        self.missing_at.take().is_some()
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 
-    /// Not on the bus. None: it was there before, an error. `Some(first)`: never seen.
-    pub fn missing(&mut self, now: Instant) -> Option<bool> {
-        if self.seen {
+    pub fn due(&self, now: Instant) -> bool {
+        if self.path == P::default() {
+            return false;
+        }
+        let wait = match self.failures {
+            0 => INTERNET_RECHECK,
+            n => (INTERNET_RETRY * (1 << (n - 1).min(8))).min(INTERNET_RETRY_MAX),
+        };
+        self.checked_at.is_none_or(|t| now - t >= wait)
+    }
+
+    /// Returns the new state when it changed. One failure doesn't take working internet down.
+    pub fn checked(&mut self, ok: bool, now: Instant) -> Option<bool> {
+        self.checked_at = Some(now);
+        self.failures = if ok { 0 } else { self.failures + 1 };
+        if self.online == Some(true) && self.failures == 1 {
             return None;
         }
-        Some(self.missing_at.replace(now).is_none())
+        (self.online.replace(ok) != Some(ok)).then_some(ok)
+    }
+
+    pub fn online(&self) -> bool {
+        self.online == Some(true)
     }
 }
 
-/// The Wi-Fi device's active connection (NM object path, "/" = none) moved away from one it had:
-/// the phone's KDE Connect LAN links to us are dead. Connecting from nothing isn't a change.
-pub fn wifi_left(prev: &str, new: &str) -> bool {
-    prev != "/" && prev != new
+/// On the hotspot: a drop shorter than this is iwd rejoining it, not the end of the session.
+pub const HOTSPOT_REJOIN: Duration = Duration::from_secs(5);
+
+/// The Wi-Fi network (iwd object path, None = not connected) moved away from one it had: the
+/// phone's KDE Connect LAN links to us are dead. Connecting from nothing isn't a change.
+pub fn wifi_left(prev: Option<&str>, new: Option<&str>) -> bool {
+    prev.is_some() && prev != new
 }
 
 /// kdeconnectd watchdog: probe interval, and the earliest re-probe when a KDE Connect call timed out.
@@ -273,80 +272,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nm_never_seen_is_not_an_error() {
+    fn hotspot_gate_blocks_only_an_unknown_network() {
         let t0 = Instant::now();
-        let mut nm = NmPresence::default();
-        assert!(!nm.skip(t0));
-        assert_eq!(nm.missing(t0), Some(true));
-        assert!(nm.skip(t0 + NM_RECHECK / 2));
-        assert!(!nm.skip(t0 + NM_RECHECK));
-        assert_eq!(nm.missing(t0 + NM_RECHECK), Some(false));
-        assert!(nm.present());
-        assert!(!nm.present());
-        assert!(!nm.skip(t0 + NM_RECHECK));
+        let mut g = HotspotGate::default();
+        assert!(g.needs_check(t0));
+        assert!(!g.blocked(), "nothing known yet");
+        assert_eq!(g.checked(Some(false), t0), Some(false));
+        assert!(g.blocked());
+        assert!(!g.needs_check(t0 + Duration::from_secs(29)));
+        assert!(g.needs_check(t0 + HOTSPOT_RECHECK));
+        assert_eq!(g.checked(Some(false), t0), None, "logged once");
+        assert_eq!(g.checked(None, t0), None, "a failed check changes nothing");
+        assert!(g.blocked());
+        assert_eq!(g.checked(Some(true), t0), Some(true));
+        assert!(!g.blocked());
     }
 
     #[test]
-    fn nm_gone_after_being_seen_is_an_error() {
+    fn internet_check_follows_the_path() {
         let t0 = Instant::now();
-        let mut nm = NmPresence::default();
-        assert!(!nm.present());
-        assert_eq!(nm.missing(t0), None);
-        assert!(!nm.skip(t0));
+        let mut c = InternetCheck::<Vec<u8>>::default();
+        assert!(!c.path(&vec![]));
+        assert!(!c.due(t0), "no routes: offline without asking");
+        assert!(c.path(&vec![1]));
+        assert!(c.due(t0));
+        assert_eq!(c.checked(true, t0), Some(true));
+        assert!(c.online());
+        assert!(!c.due(t0 + Duration::from_secs(299)));
+        assert!(c.due(t0 + INTERNET_RECHECK));
+        assert!(c.path(&vec![2]), "another uplink");
+        assert!(!c.online());
+        assert!(c.due(t0));
+        c.checked(true, t0);
+        c.path(&vec![]);
+        assert!(!c.online());
     }
 
     #[test]
-    fn hotspot_gate_wifi_device_logs_changes_only() {
-        let mut g = HotspotGate::default();
-        assert_eq!(g.wifi_device(true), None, "present at start: normal");
-        assert_eq!(g.block(), None);
-        assert_eq!(g.wifi_device(true), None);
-        assert_eq!(g.wifi_device(false), Some(false));
-        assert_eq!(g.block(), Some(HotspotBlock::NoWifiDevice));
-        assert_eq!(g.wifi_device(false), None);
-        assert_eq!(g.wifi_device(true), Some(true), "USB dongle plugged in");
-        assert_eq!(g.block(), None);
-        let mut g = HotspotGate::default();
-        assert_eq!(g.wifi_device(false), Some(false), "absent at start: log it");
+    fn internet_check_tolerates_one_failure_and_backs_off() {
+        let t0 = Instant::now();
+        let mut c = InternetCheck::<Vec<u8>>::default();
+        c.path(&vec![1]);
+        c.checked(true, t0);
+        assert_eq!(c.checked(false, t0), None);
+        assert!(c.online());
+        assert!(c.due(t0 + INTERNET_RETRY));
+        assert_eq!(c.checked(false, t0), Some(false));
+        assert!(!c.online());
+        assert!(!c.due(t0 + Duration::from_secs(3)));
+        assert!(c.due(t0 + Duration::from_secs(4)));
+        for _ in 0..50 {
+            c.checked(false, t0);
+        }
+        assert!(!c.due(t0 + Duration::from_secs(29)));
+        assert!(c.due(t0 + INTERNET_RETRY_MAX));
+        assert_eq!(c.checked(true, t0), Some(true));
     }
 
     #[test]
-    fn hotspot_gate_missing_connection() {
+    fn internet_check_first_failure_on_a_new_path_counts() {
         let t0 = Instant::now();
-        let mut g = HotspotGate::default();
-        g.wifi_device(true);
-        assert!(g.needs_conn_check(t0));
-        assert_eq!(g.conn_checked(Some(false), t0), Some(false));
-        assert_eq!(g.block(), Some(HotspotBlock::NoConnection));
-        // Rate-limited re-check, missing again: no new log.
-        assert!(!g.needs_conn_check(t0 + Duration::from_secs(29)));
-        assert!(g.needs_conn_check(t0 + HOTSPOT_CONN_RECHECK));
-        assert_eq!(g.conn_checked(Some(false), t0 + HOTSPOT_CONN_RECHECK), None);
-        // A failed check changes nothing.
-        assert_eq!(g.conn_checked(None, t0 + 2 * HOTSPOT_CONN_RECHECK), None);
-        assert_eq!(g.block(), Some(HotspotBlock::NoConnection));
-        // Created later: unblocked, logged once.
-        assert_eq!(
-            g.conn_checked(Some(true), t0 + 3 * HOTSPOT_CONN_RECHECK),
-            Some(true)
-        );
-        assert_eq!(g.block(), None);
-        assert_eq!(
-            g.conn_checked(Some(true), t0 + 4 * HOTSPOT_CONN_RECHECK),
-            None
-        );
-    }
-
-    #[test]
-    fn hotspot_gate_no_wifi_wins_and_unknown_is_not_a_block() {
-        let t0 = Instant::now();
-        let mut g = HotspotGate::default();
-        assert_eq!(g.block(), None, "nothing known yet");
-        g.conn_checked(None, t0);
-        assert_eq!(g.block(), None, "failed check");
-        g.conn_checked(Some(false), t0);
-        g.wifi_device(false);
-        assert_eq!(g.block(), Some(HotspotBlock::NoWifiDevice));
+        let mut c = InternetCheck::<Vec<u8>>::default();
+        c.path(&vec![1]);
+        assert_eq!(c.checked(false, t0), Some(false));
+        assert!(!c.online());
     }
 
     #[test]
@@ -435,14 +424,14 @@ mod tests {
     #[test]
     fn wifi_left_only_when_leaving_a_connection() {
         let (a, b) = (
-            "/org/freedesktop/NetworkManager/ActiveConnection/1",
-            "/org/freedesktop/NetworkManager/ActiveConnection/2",
+            Some("/net/connman/iwd/0/4/a"),
+            Some("/net/connman/iwd/0/4/b"),
         );
-        assert!(wifi_left(a, "/"));
+        assert!(wifi_left(a, None));
         assert!(wifi_left(a, b));
-        assert!(!wifi_left("/", a));
+        assert!(!wifi_left(None, a));
         assert!(!wifi_left(a, a));
-        assert!(!wifi_left("/", "/"));
+        assert!(!wifi_left(None, None));
     }
 
     const T: Duration = Duration::from_secs(10);
