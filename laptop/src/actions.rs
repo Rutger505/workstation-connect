@@ -71,7 +71,7 @@ const NOTIFY_MAX: usize = 600;
 pub async fn report(title: &str, e: anyhow::Error) -> anyhow::Error {
     let msg = format!("{e:#}");
     error!(title, "action failed: {msg}");
-    notify(title, &msg).await;
+    notify(title, &msg, None).await;
     upload_failure().await;
     e
 }
@@ -88,12 +88,21 @@ fn shorten(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// Notification bodies are markup.
+fn escape_markup(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// notify-send; missing or failing: logged, the reason is in the journal and on stderr anyway.
-async fn notify(title: &str, body: &str) {
+/// `show_for`: None = the notification server's default.
+pub async fn notify(title: &str, body: &str, show_for: Option<Duration>) {
     if !which("notify-send") {
         warn!("notify-send not installed (libnotify): no desktop notification");
         return;
     }
+    let expire = show_for.map_or(-1, |d| d.as_millis() as i64);
     let res = tokio::time::timeout(
         NOTIFY_TIMEOUT,
         Command::new("notify-send")
@@ -101,8 +110,10 @@ async fn notify(title: &str, body: &str) {
                 "--app-name=workstation-connect",
                 "--urgency=normal",
                 "--icon=phone",
+                &format!("--expire-time={expire}"),
+                "--",
                 title,
-                &shorten(body, NOTIFY_MAX),
+                &escape_markup(&shorten(body, NOTIFY_MAX)),
             ])
             .kill_on_drop(true)
             .output(),
@@ -245,7 +256,7 @@ async fn send_clipboard(kde: &Kde, id: &str) -> Result<()> {
         }
         crate::clip::Kind::Text => unreachable!("text is always sendable"),
     };
-    notify("Clipboard not sent", &body).await;
+    notify("Clipboard not sent", &body, None).await;
     Ok(())
 }
 
@@ -592,7 +603,9 @@ fn detect_menu() -> Result<Vec<String>> {
         .iter()
         .find(|c| which(c[0]))
         .map(|c| c.iter().map(|s| s.to_string()).collect())
-        .context("no menu program (workstation-menu/walker/fuzzel/wofi/rofi); set `menu` in config.toml")
+        .context(
+            "no menu program (workstation-menu/walker/fuzzel/wofi/rofi); set `menu` in config.toml",
+        )
 }
 
 async fn pick_files() -> Result<Vec<std::path::PathBuf>> {
@@ -669,8 +682,7 @@ mod tests {
         let info = |v: &MenuStatus| info_line("v12", v);
         let ok = json!({"at": 1, "outcome": "up_to_date", "latest": "v12", "error": null});
         let out = json!({"at": 1, "outcome": "outdated", "latest": "v13", "error": null});
-        let bad =
-            json!({"at": 1, "outcome": "failed", "latest": null, "error": "no network"});
+        let bad = json!({"at": 1, "outcome": "failed", "latest": null, "error": "no network"});
         let upd = |state: &str| json!({"installed": "v12", "latest": "v13", "state": state});
 
         assert_eq!(

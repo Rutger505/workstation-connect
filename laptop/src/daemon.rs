@@ -41,6 +41,9 @@ pub enum Mode {
     Selftest,
 }
 
+/// Status error for the one failure nobody can do anything about.
+pub const PHONE_AWAY: &str = "phone not in reach over Bluetooth";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     /// Running daemon's version (may differ from the installed CLI until restarted).
@@ -54,6 +57,8 @@ pub struct Status {
     pub error: Option<String>,
     /// iwd can't be used, so the hotspot can't be joined (laptop only).
     pub wifi_error: Option<String>,
+    /// iwd has the phone's hotspot saved (laptop only; None: not checked yet).
+    pub hotspot_saved: Option<bool>,
     /// Only when the installed workstation-connect is behind GitHub main.
     pub update: Option<crate::update::Update>,
     /// Last finished update check (None: none yet, or the build commit is unknown).
@@ -62,7 +67,35 @@ pub struct Status {
     pub kde_health: KdeHealth,
     /// Our kdeconnect build needs a rebuild / is rebuilding (None: current or unknown).
     pub kde_build: Option<String>,
+    /// Phone connected in KDE Connect (None: not known yet, or no graphical session).
+    pub kde_connected: Option<bool>,
     pub tailscale: TailscaleStatus,
+}
+
+impl Status {
+    pub fn new() -> Self {
+        Self {
+            version: crate::update::VERSION,
+            commit: crate::update::COMMIT,
+            mode: Mode::Idle,
+            paused: false,
+            phone: Link::default(),
+            offline_secs: None,
+            error: None,
+            wifi_error: None,
+            hotspot_saved: None,
+            update: None,
+            update_check: None,
+            kde_health: KdeHealth {
+                state: KdeState::Unknown,
+                last_restart: None,
+                restart_error: None,
+            },
+            kde_build: None,
+            kde_connected: None,
+            tailscale: TailscaleStatus::default(),
+        }
+    }
 }
 
 /// KDE Connect over Tailscale (`tailscale_watch`).
@@ -224,25 +257,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
         .parse()
         .with_context(|| format!("phone address {:?}", cfg.phone))?;
     let phone = Phone::spawn(addr);
-    let (status, _) = watch::channel(Status {
-        version: crate::update::VERSION,
-        commit: crate::update::COMMIT,
-        mode: Mode::Idle,
-        paused: false,
-        phone: Link::default(),
-        offline_secs: None,
-        error: None,
-        wifi_error: None,
-        update: None,
-        update_check: None,
-        kde_health: KdeHealth {
-            state: KdeState::Unknown,
-            last_restart: None,
-            restart_error: None,
-        },
-        kde_build: None,
-        tailscale: TailscaleStatus::default(),
-    });
+    let (status, _) = watch::channel(Status::new());
     let (check_now, check_requests) = tokio::sync::mpsc::channel(16);
     let ctx = Arc::new(Ctx {
         cfg,
@@ -322,6 +337,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     tokio::spawn(wifi_guard(ctx.clone()));
     tokio::spawn(tailscale_watch(ctx.clone()).instrument(info_span!("tailscale")));
     tokio::spawn(serve_socket(ctx.clone()));
+    tokio::spawn(crate::faults::watch(ctx.status.subscribe()).instrument(info_span!("faults")));
 
     loop {
         idle(&ctx, &mut idle_mem).await;
@@ -402,6 +418,9 @@ async fn check_hotspot_known(ctx: &Ctx, mem: &mut IdleMemory) {
         }
     };
     debug!(ssid, known = ?known, "hotspot checked in iwd");
+    if known.is_some() {
+        ctx.set(|s| s.hotspot_saved = known);
+    }
     match mem.gate.checked(known, Instant::now()) {
         Some(false) => warn!(
             "iwd has no saved network {ssid:?}: not asking the phone for its hotspot until it does \
@@ -423,7 +442,7 @@ async fn hotspot_block(ctx: &Ctx, wifi: &Wifi, mem: &mut IdleMemory) -> Option<S
             "{iface} has no internet but goes before Wi-Fi: unplug it to use the hotspot"
         ));
     }
-    if mem.gate.needs_check(Instant::now()) {
+    if mem.gate.needs_check(Instant::now(), logic::HOTSPOT_RECHECK) {
         check_hotspot_known(ctx, mem).await;
     }
     mem.gate.blocked().then(|| {
@@ -488,6 +507,13 @@ async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
         let wifi = ctx.net.wifi().await;
         trace!(?wifi, "idle poll");
         note_wifi(ctx, &wifi, mem);
+        if wifi.station().is_some()
+            && mem
+                .gate
+                .needs_check(Instant::now(), logic::HOTSPOT_RECHECK_IDLE)
+        {
+            check_hotspot_known(ctx, mem).await;
+        }
         if ctx.on_hotspot(&wifi) {
             info!("already on the phone: taking over");
             return;
@@ -561,11 +587,10 @@ async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
                 ctx.error_once("phone: Shizuku not running (start it via wireless debugging)")
             }
             _ => {
-                let msg = "phone not in reach over Bluetooth";
-                if ctx.status.borrow().error.as_deref() != Some(msg) {
-                    info!("offline, but {msg}: waiting for the link");
+                if ctx.status.borrow().error.as_deref() != Some(PHONE_AWAY) {
+                    info!("offline, but {PHONE_AWAY}: waiting for the link");
                 }
-                ctx.set(|s| s.error = Some(msg.into()))
+                ctx.set(|s| s.error = Some(PHONE_AWAY.into()))
             }
         }
     }
@@ -840,11 +865,13 @@ async fn kde_watch(ctx: Arc<Ctx>) {
                 let lan = info.providers.iter().any(|p| p.starts_with("Lan"));
                 ctx.kde_lan
                     .send_if_modified(|l| l.replace(lan) != Some(lan));
+                ctx.set(|s| s.kde_connected = Some(info.reachable));
                 last = Some(info);
                 last_err = None;
             }
             Err(e) => {
                 kde = None; // reconnect: bus or kdeconnectd restarted
+                ctx.set(|s| s.kde_connected = (!waiting).then_some(false));
                 if crate::kde::timed_out(&e) {
                     ctx.kde_poke.notify_one();
                 }

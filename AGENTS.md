@@ -30,6 +30,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - `kde.rs` `Kde`: kdeconnectd D-Bus calls, `UNIT`, `pause_sync` + `PROVIDER_LOCK`, `systemctl`. `kdebuild.rs`: our kdeconnect build, recipe `laptop/kdeconnect/*` embedded via `FILES`, auto-rebuild unit `BUILD_UNIT`.
 - `tailscale.rs`: Tailscale IP checks, managed custom-device entry (`merge`, `without`, `load_managed`/`save_managed`/`forget_managed`; daemon manages it only while KDE Connect has a paired phone).
 - `ctl.rs`: socket client `request`, `waybar` (re-reads KDE Connect on `Kde::phone_changes` signals, 120 s fallback; polling every 5 s cost battery) + pure `format_waybar` (shared by waybar and workstation's quickshell bar via its `workstation-connect-status`). `actions.rs`: `Action`, `menu`, `run` (clip/send/browse/screen), `setup`, `report` (failure → notification + upload). `clip.rs`: clipboard type → `Kind` (what the phone can receive).
+- `faults.rs`: `faults` (`Status` → what's wrong, pure), `Reminder` (grace + 15 min repeat), `watch` (daemon task → `actions::notify`).
 - Screen: `screen.rs` `run` (adb candidates: device → mDNS → remembered → Tailscale, else Shizuku route), `screen_session.rs` (`request` via daemon, `Relay`, fake-phone e2e tests), `screenwire.rs` (wire crypto; twin app `scrcpy/ScreenWire.kt`), `adb_shim.rs` (fake adb, pure `answer`).
 - `bt_release.rs` `run`: `bluetooth-release` subcommand (ctl `bluetooth_release` → `Cmd::BluetoothRelease`), `parse_mac`; `for_phone`: the phone's `BtReleaseRequest` → BlueZ disconnect → `Cmd::BluetoothReleaseReply`.
 - `unpair.rs` `run`: `unpair` subcommand, best-effort steps (KDE Connect, Tailscale custom device, `screen.json`, Bluetooth bond) + summary.
@@ -52,7 +53,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 ## Recipes
 
 - **Protocol change**: README section + `proto.rs` + app `Proto.kt` together; new `*_VERSION` const, send only to phones reporting it (old apps keep working); typed frames = first byte bit 128. Parse first (+ `proto.rs` tests), then surface it (status/waybar/menu/selftest) in a separate commit.
-- **New status field shown to Rutger**: `Status` (+ `TailscaleStatus` etc.) in daemon.rs → set via `ctx.set` → `format_waybar` (+ test in ctl.rs) → menu line in actions.rs → selftest step → README status/waybar.
+- **New status field shown to Rutger**: `Status` + `Status::new` (+ `TailscaleStatus` etc.) in daemon.rs → set via `ctx.set` → a fault he can act on: `faults` in faults.rs (+ test) → `format_waybar` (+ test in ctl.rs) → menu line in actions.rs → selftest step → README status/waybar.
 - **kdeconnectd behaviour (patch)**: `laptop/kdeconnect/<name>.patch` → `patches=(…)` in `kdeconnect/build` + `FILES` in kdebuild.rs (array length) → README + Pitfall here. `embeds_whole_recipe` test checks both lists. Pin bump: `KDECONNECT_VERSION` + `KDECONNECT_SHA256` in `pin`. Ships with auto-update, daemon rebuilds.
 - **kdeconnectd unit change**: `laptop/kdeconnect/kdeconnectd.service` only (not in the recipe hash: the daemon's `--check` sees it outdated and rewrites it, no recompile; touching `build` does recompile).
 - **New D-Bus call to kdeconnectd**: method on `Kde` (has `CALL` timeout), proxy via `proxy`/`daemon_uncached` (`ensure_startable`: `NoSession` instead of activating it without a graphical session); on timeout `kde_poke` so the watchdog probes early. API from kdeconnect-kde `core/*.h`, `plugins/*plugin.h` (Q_SCRIPTABLE/Q_PROPERTY).
@@ -83,7 +84,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Hotspot only** (2026-11-23): BT PAN on the laptop's MT7921 unusable (phone-gateway RTT 2-60 s, Wi-Fi off 2-6 s, NETDEV WATCHDOG tx timeouts). Want BT tethering back: git history (c150355 era) + newer kernel/firmware or a USB BT dongle.
 - Switch networks exactly once, never flap: each saved Wi-Fi one try per session, `ignore_ssids` for train Wi-Fi. Open connections drop + reconnect: accepted.
 - Typing via phone: trackpad keyboard button (phone IME → kdeconnectd mousepad, injected via luminous like the pointer).
-- Bar: no signal icon; colours only in workstation's quickshell bar (`Bar.qml`, by class): grey = no phone, red = class `warning`, set exactly when the text has `󰀦` (new warning → the `warning` condition in `format_waybar`, no bar change). Out of scope: answering calls, ring phone/laptop, own laptop notification popups.
+- Bar: no signal icon; colours only in workstation's quickshell bar (`Bar.qml`, by class): grey = no phone, red = class `warning`, set exactly when the text has `󰀦` (new warning → the `warning` condition in `format_waybar`, no bar change). Out of scope: answering calls, ring phone/laptop, notification popups for the phone's own notifications. In scope (2026-12-25): every fault as a desktop notification, repeated while it lasts, a bar icon alone goes unnoticed.
 
 ## Testing
 

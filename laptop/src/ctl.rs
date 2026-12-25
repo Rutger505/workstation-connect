@@ -296,7 +296,12 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
     let problem = phone.and_then(|p| p["problem"].as_str());
     let ts_paused = daemon.is_some_and(|v| v["tailscale"]["phone_paused"] == true);
     let kde_hung = daemon.is_some_and(|v| v["kde_health"]["state"] == "hung");
-    let wifi_error = daemon.and_then(|v| v["wifi_error"].as_str());
+    let wifi_error = daemon.and_then(|v| {
+        let unsaved = v["hotspot_saved"] == false;
+        v["wifi_error"]
+            .as_str()
+            .or(unsaved.then_some("the phone's hotspot isn't saved, connect to it once by hand"))
+    });
     let warning = problem.is_some() || ts_paused || kde_down || kde_hung || wifi_error.is_some();
     if warning {
         text.push_str(" 󰀦");
@@ -505,6 +510,9 @@ mod tests {
         let mut v = json!({"mode": "idle", "phone": {"connected": true}, "wifi_error": null});
         let ok = format_waybar(Some(&v), &KdeView::Unknown, false);
         assert_eq!(ok["class"], "idle");
+        v["hotspot_saved"] = json!(false);
+        let w = format_waybar(Some(&v), &KdeView::Unknown, false);
+        assert!(w["tooltip"].as_str().unwrap().contains("isn't saved"));
         v["wifi_error"] = json!("iwd isn't running");
         let w = format_waybar(Some(&v), &KdeView::Unknown, false);
         assert_eq!(w["class"], json!(["idle", "warning", "wifi-error"]));

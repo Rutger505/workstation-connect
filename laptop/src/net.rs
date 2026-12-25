@@ -61,6 +61,9 @@ pub struct Network {
     pub ssid: String,
 }
 
+/// Also what a Wi-Fi switched off on purpose looks like.
+pub const NO_DEVICE: &str = "no Wi-Fi device in iwd (radio off?)";
+
 impl Wifi {
     pub fn station(&self) -> Option<&Station> {
         match self {
@@ -91,7 +94,7 @@ impl Wifi {
     pub fn problem(&self) -> Option<String> {
         match self {
             Wifi::Unavailable(e) => Some(e.clone()),
-            Wifi::NoDevice => Some("no Wi-Fi device in iwd (radio off?)".into()),
+            Wifi::NoDevice => Some(NO_DEVICE.into()),
             Wifi::Station(_) => None,
         }
     }
