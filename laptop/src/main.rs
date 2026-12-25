@@ -225,7 +225,8 @@ async fn run() -> Result<()> {
     }
     let action = matches!(
         cmd,
-        Command::Menu
+        Command::Waybar
+            | Command::Menu
             | Command::Clip
             | Command::Send { .. }
             | Command::Browse
@@ -236,7 +237,7 @@ async fn run() -> Result<()> {
     if action {
         // Started from waybar/binds/menus: stderr goes nowhere, so also log to the journal.
         // Unpair too: what it removed belongs in the uploaded logs. Bluetooth release: run by
-        // scripts.
+        // scripts. Waybar: what the bar showed.
         let level = match config::Config::load() {
             Ok(c) => c.log_level,
             Err(_) => None, // the action itself logs config problems

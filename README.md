@@ -195,7 +195,9 @@ journalctl --user -fu workstation-connect
 Phone battery comes from the Bluetooth link when in reach, else from KDE Connect (no signal icon: Rutger dropped it). Battery icon = Nerd Font
 battery icons (charging set only when KDE Connect reports charging; the Bluetooth frame has no flag).
 CSS classes: `idle`, `nophone`, `offline`, `activating` (also during a selftest), `tethered`, `paused`, `down`
-(extra flag classes below, e.g. `tailscale-paused`: see How it works).
+(extra flag classes below, e.g. `tailscale-paused`: see How it works). Every warning sign `󰀦` in the text comes with
+class `warning`: colour the bar by that one. Each class change is logged to the journal
+(`journalctl --user -t workstation-connect-cli`) and uploaded with the logs.
 Outdated install (a newer GitHub release than the installed `v<n>`): daemon checks right at start (failed checks
 retried after 5 s, doubling up to 5 min, until one succeeds: boot without DNS yet), then on every published release
 (GitHub webhook → ntfy.sh topic, streamed by the daemon; also on each stream (re)connect), every network reconnect,
@@ -210,7 +212,7 @@ becomes `["<class>", "outdated"]`.
 - `auto_update = false`: only the marker; menu gets **Update workstation-connect**.
 After an update the running `workstation-connect waybar` re-execs the new binary (same pid + stdout) once the
 daemon restart ends its watch: new bar output without restarting the bar.
-kdeconnectd hung (watchdog, below): text gets `󰄢`, class adds `kde-hung`, tooltip + menu info line
+kdeconnectd hung (watchdog, below): text gets `󰀦`, class adds `kde-hung`, tooltip + menu info line
 say so.
 Phone on Bluetooth but KDE Connect not connected for 30 s (not while paused, activating or in a selftest):
 text gets `󰀦`, class adds `kde-disconnected`, tooltip says so.

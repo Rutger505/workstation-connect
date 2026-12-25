@@ -81,7 +81,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Hotspot only** (2026-11-23): BT PAN on the laptop's MT7921 unusable (phone-gateway RTT 2-60 s, Wi-Fi off 2-6 s, NETDEV WATCHDOG tx timeouts). Want BT tethering back: git history (c150355 era) + newer kernel/firmware or a USB BT dongle.
 - Switch networks exactly once, never flap: each saved Wi-Fi one try per session, `ignore_ssids` for train Wi-Fi. Open connections drop + reconnect: accepted.
 - Typing via phone: trackpad keyboard button (phone IME → kdeconnectd mousepad, injected via luminous like the pointer).
-- Bar: no signal icon; colours only in workstation's quickshell bar (`Bar.qml`, by class): grey = no phone, red = warning (`󰀦`). New warning class → add it there too. Out of scope: answering calls, ring phone/laptop, own laptop notification popups.
+- Bar: no signal icon; colours only in workstation's quickshell bar (`Bar.qml`, by class): grey = no phone, red = class `warning`, set exactly when the text has `󰀦` (new warning → the `warning` condition in `format_waybar`, no bar change). Out of scope: answering calls, ring phone/laptop, own laptop notification popups.
 
 ## Testing
 
