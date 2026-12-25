@@ -1,11 +1,11 @@
-//! The daemon: watches NetworkManager, asks the phone for its hotspot when offline, joins it,
+//! The daemon: watches the network, asks the phone for its hotspot when offline, joins it,
 //! switches back to known Wi-Fi, turns everything off on sleep or pause.
 
 use crate::config::Config;
 use crate::kde::DeviceInfo;
-use crate::logic::{self, HotspotBlock, HotspotGate, OfflineTimer};
+use crate::logic::{self, HotspotGate, OfflineTimer};
 use crate::logs::{Reason, Uploader};
-use crate::net::{self, Nm, Snapshot};
+use crate::net::{self, Net, Wifi};
 use crate::phone::{Link, LinkEvent, Phone};
 use crate::proto::{self, Cmd};
 use crate::selftest::{Res, Step};
@@ -52,6 +52,8 @@ pub struct Status {
     pub phone: Link,
     pub offline_secs: Option<u64>,
     pub error: Option<String>,
+    /// iwd can't be used, so the hotspot can't be joined (laptop only).
+    pub wifi_error: Option<String>,
     /// Only when the installed workstation-connect is behind GitHub main.
     pub update: Option<crate::update::Update>,
     /// Last finished update check (None: none yet, or the build commit is unknown).
@@ -102,7 +104,9 @@ pub struct KdeHealth {
 
 struct Ctx {
     cfg: Config,
-    nm: Nm,
+    net: Net,
+    /// Only a laptop ever asks the phone: a desktop is wired.
+    laptop: bool,
     phone: Phone,
     status: watch::Sender<Status>,
     paused: watch::Sender<bool>,
@@ -173,8 +177,8 @@ impl Ctx {
     }
 
     /// Already on the phone's hotspot.
-    fn on_hotspot(&self, snap: &Snapshot) -> bool {
-        snap.is_active(&self.cfg.hotspot_connection)
+    fn on_hotspot(&self, wifi: &Wifi) -> bool {
+        wifi.is_on(&self.cfg.hotspot_connection)
     }
 
     fn on_phone(&self) -> bool {
@@ -214,8 +218,6 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     for key in cfg.obsolete_keys() {
         warn!("config: `{key}` is obsolete (Bluetooth tethering is gone), ignored: remove it");
     }
-    // Hotspot connection checked on the first offline spell with a Wi-Fi device, not here:
-    // a wired desktop without Wi-Fi shouldn't warn about it at every start.
     let mut idle_mem = IdleMemory::default();
     let addr = cfg
         .phone
@@ -230,6 +232,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
         phone: Link::default(),
         offline_secs: None,
         error: None,
+        wifi_error: None,
         update: None,
         update_check: None,
         kde_health: KdeHealth {
@@ -243,7 +246,8 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     let (check_now, check_requests) = tokio::sync::mpsc::channel(16);
     let ctx = Arc::new(Ctx {
         cfg,
-        nm: Nm::new().await?,
+        net: Net::new().await?,
+        laptop: net::is_laptop(),
         phone,
         status,
         paused: watch::channel(false).0,
@@ -260,6 +264,9 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
         "workstation-connect {} started",
         crate::update::VERSION_LONG
     );
+    if !ctx.laptop {
+        info!("no battery, so not a laptop: never asking the phone for its hotspot");
+    }
     debug!(socket = %socket_path().display(), "tasks starting");
     ctx.uploader.trigger(Reason::Start);
 
@@ -320,10 +327,11 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
         idle(&ctx, &mut idle_mem).await;
         let epoch = ctx.epoch();
         let result = match activate(&ctx, epoch).await {
-            Ok(()) => {
+            Ok(true) => {
                 ctx.uploader.trigger(Reason::HotspotOk);
                 on_phone(&ctx, epoch).await
             }
+            Ok(false) => Ok(()),
             Err(e) => {
                 if !e.is::<Aborted>() {
                     ctx.uploader.trigger(Reason::HotspotFail);
@@ -354,48 +362,76 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
 #[derive(Default)]
 struct IdleMemory {
     gate: HotspotGate,
-    nm: logic::NmPresence,
-    conn_check_err: Option<String>,
-    /// Last logged default-route interface NM doesn't manage.
-    uplink: Option<String>,
+    check_err: Option<String>,
+    wifi_problem: Option<String>,
 }
 
-/// Re-checks that the hotspot NM connection exists; logs changes, marks it hidden when found.
-async fn check_hotspot_conn(hotspot: &str, mem: &mut IdleMemory) {
-    let now = Instant::now();
-    let exists = match net::connection_exists(hotspot).await {
-        Ok(x) => {
-            mem.conn_check_err = None;
-            Some(x)
+/// Logs when the Wi-Fi becomes unusable or usable again; iwd trouble also shows in the status.
+fn note_wifi(ctx: &Ctx, wifi: &Wifi, mem: &mut IdleMemory) {
+    let problem = wifi.problem();
+    if problem == mem.wifi_problem {
+        return;
+    }
+    let error = problem
+        .clone()
+        .filter(|_| matches!(wifi, Wifi::Unavailable(_)));
+    match (&problem, &error) {
+        (_, Some(e)) => warn!("auto hotspot can't work: {e}"),
+        (Some(p), None) => info!("hotspot can't be joined: {p}"),
+        (None, _) => info!("Wi-Fi usable again"),
+    }
+    ctx.set(|s| s.wifi_error = error);
+    mem.wifi_problem = problem;
+}
+
+/// Re-checks that iwd has the hotspot saved; logs changes.
+async fn check_hotspot_known(ctx: &Ctx, mem: &mut IdleMemory) {
+    let ssid = ctx.cfg.hotspot_connection.as_str();
+    let known = match ctx.net.is_known(ssid).await {
+        Ok(known) => {
+            mem.check_err = None;
+            Some(known)
         }
         Err(e) => {
             let e = format!("{e:#}");
-            if mem.conn_check_err.as_ref() != Some(&e) {
-                warn!("hotspot connection check: {e}");
-                mem.conn_check_err = Some(e);
+            if mem.check_err.as_ref() != Some(&e) {
+                warn!("is the hotspot saved in iwd: {e}");
+                mem.check_err = Some(e);
             }
             None
         }
     };
-    debug!(connection = hotspot, exists = ?exists, "hotspot connection checked");
-    match mem.gate.conn_checked(exists, now) {
+    debug!(ssid, known = ?known, "hotspot checked in iwd");
+    match mem.gate.checked(known, Instant::now()) {
         Some(false) => warn!(
-            connection = hotspot,
-            "hotspot connection {hotspot:?} doesn't exist in NetworkManager: not asking the phone \
-             for its hotspot until it does (create it as in the README setup, or fix \
-             `hotspot_connection` in the config; re-checked when offline)"
+            "iwd has no saved network {ssid:?}: not asking the phone for its hotspot until it does \
+             (connect to it once by hand, or fix `hotspot_connection` in the config)"
         ),
-        Some(true) => {
-            info!(
-                connection = hotspot,
-                "hotspot connection {hotspot:?} present"
-            );
-            if let Err(e) = net::ensure_hidden(hotspot).await {
-                warn!("hotspot connection: {e:#}");
-            }
-        }
+        Some(true) => info!("hotspot {ssid:?} is saved in iwd"),
         None => {}
     }
+}
+
+/// Why asking the phone can't help right now.
+async fn hotspot_block(ctx: &Ctx, wifi: &Wifi, mem: &mut IdleMemory) -> Option<String> {
+    let station = match wifi.station() {
+        Some(s) => s,
+        None => return wifi.problem(),
+    };
+    if let Some(iface) = net::preferred_over(&net::default_routes().await, &station.iface) {
+        return Some(format!(
+            "{iface} has no internet but goes before Wi-Fi: unplug it to use the hotspot"
+        ));
+    }
+    if mem.gate.needs_check(Instant::now()) {
+        check_hotspot_known(ctx, mem).await;
+    }
+    mem.gate.blocked().then(|| {
+        format!(
+            "hotspot {:?} isn't saved in iwd (README setup)",
+            ctx.cfg.hotspot_connection
+        )
+    })
 }
 
 /// Returns when the phone should take over (or we're already on it, e.g. after a daemon restart).
@@ -403,7 +439,8 @@ async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
     let mut timer = OfflineTimer::default();
     let threshold = Duration::from_secs(ctx.cfg.offline_secs);
     let mut resumes = ctx.resumes.subscribe();
-    let exclude = [ctx.cfg.hotspot_connection.as_str()];
+    let mut exclude = vec![ctx.cfg.hotspot_connection.as_str()];
+    exclude.extend(ctx.cfg.ignore_ssids.iter().map(String::as_str));
     // Last decision, so it's logged on change only (the loop runs every second).
     let mut was_trigger = false;
     loop {
@@ -439,103 +476,50 @@ async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
         if resumes.has_changed().unwrap_or(false) {
             resumes.mark_unchanged();
             debug!("resumed: offline timer reset");
-            timer.reset(); // pre-suspend scan says nothing about where we woke up
+            // Neither the scan nor the internet check says anything about where we woke up.
+            timer.reset();
+            ctx.net.recheck().await;
             was_trigger = false;
         }
-        if mem.nm.skip(Instant::now()) {
+        if !ctx.laptop {
+            ctx.mode(Mode::Idle);
             continue;
         }
-        let snap = match ctx.nm.snapshot().await {
-            Ok(s) => {
-                if mem.nm.present() {
-                    info!("NetworkManager appeared: auto hotspot logic on");
-                }
-                s
-            }
-            Err(e) => {
-                if net::nm_missing(&e)
-                    && let Some(first) = mem.nm.missing(Instant::now())
-                {
-                    if first {
-                        info!(
-                            recheck_s = logic::NM_RECHECK.as_secs(),
-                            "NetworkManager not running: auto hotspot unavailable ({e:#})"
-                        );
-                    }
-                    ctx.set(|s| {
-                        s.mode = Mode::Idle;
-                        s.offline_secs = None;
-                        s.error = None;
-                    });
-                    timer.reset();
-                    continue;
-                }
-                ctx.error_once(format!("NetworkManager: {e:#}"));
-                continue;
-            }
-        };
-        trace!(?snap, "idle poll");
-        if ctx.on_hotspot(&snap) {
+        let wifi = ctx.net.wifi().await;
+        trace!(?wifi, "idle poll");
+        note_wifi(ctx, &wifi, mem);
+        if ctx.on_hotspot(&wifi) {
             info!("already on the phone: taking over");
             return;
         }
-        match mem.gate.wifi_device(snap.wifi_device) {
-            Some(true) => info!("Wi-Fi device managed by NetworkManager: hotspot usable"),
-            Some(false) => info!(
-                "no Wi-Fi device managed by NetworkManager: the phone's hotspot can't be joined, \
-                 never asking for it"
-            ),
-            None => {}
-        }
-        if snap.unmanaged_uplink != mem.uplink {
-            match &snap.unmanaged_uplink {
-                Some(iface) => info!(
-                    "internet via {iface} (default route, not managed by NetworkManager): \
-                     counting as online"
-                ),
-                None => info!(
-                    "default route via {} gone",
-                    mem.uplink.as_deref().unwrap_or("?")
-                ),
-            }
-            mem.uplink = snap.unmanaged_uplink.clone();
-        }
-        let online = snap.has_internet();
+        let online = ctx.net.online().await;
+        let connecting = wifi.connecting();
         let mut now = Instant::now();
-        timer.update(online, snap.connecting, now, threshold);
-        // Without a Wi-Fi device there's nothing to scan: the timer falls back to the threshold.
-        if snap.wifi_device && timer.needs_scan(now) {
+        timer.update(online, connecting, now, threshold);
+        // Nothing to scan with, or iwd is already joining one: the timer falls back to the threshold.
+        if wifi.station().is_some() && !connecting && timer.needs_scan(now) {
             ctx.set(|s| s.mode = Mode::Offline);
-            let scan_start = Instant::now();
-            let known = match net::known_wifi_visible(&exclude, &ctx.cfg.ignore_ssids).await {
-                Ok(k) => {
-                    info!(
-                        "offline: {}",
-                        if k {
-                            "known Wi-Fi in range, giving NetworkManager its chance"
-                        } else {
-                            "no known Wi-Fi in range, asking the phone now"
-                        }
-                    );
-                    Some(k)
+            let known = match ctx.net.known_wifi(&exclude, net::ANY_SIGNAL).await {
+                Ok(Some(ssid)) => {
+                    info!("offline: known Wi-Fi {ssid:?} in range, giving iwd its chance");
+                    Some(true)
+                }
+                Ok(None) => {
+                    info!("offline: no known Wi-Fi in range, asking the phone now");
+                    Some(false)
                 }
                 Err(e) => {
                     warn!(
-                        "offline scan: {e:#} (waiting {}s for NetworkManager instead)",
+                        "offline scan: {e:#} (waiting {}s for iwd instead)",
                         threshold.as_secs()
                     );
                     None
                 }
             };
-            debug!(
-                known_in_range = ?known,
-                elapsed_ms = scan_start.elapsed().as_millis() as u64,
-                "offline scan done"
-            );
             now = Instant::now();
             timer.scanned(known, now);
         }
-        let trigger = timer.update(online, snap.connecting, now, threshold);
+        let trigger = timer.update(online, connecting, now, threshold);
         let offline = timer.offline_for(now).map(|d| d.as_secs());
         ctx.set(|s| {
             s.mode = if online { Mode::Idle } else { Mode::Offline };
@@ -548,9 +532,7 @@ async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
             debug!(
                 trigger,
                 online,
-                nm_online = snap.online,
-                uplink = ?snap.unmanaged_uplink,
-                connecting = snap.connecting,
+                connecting,
                 offline_secs = ?offline,
                 threshold_secs = threshold.as_secs(),
                 "offline decision: {}",
@@ -561,21 +543,10 @@ async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
         if !trigger {
             continue;
         }
-        if snap.wifi_device && mem.gate.needs_conn_check(now) {
-            check_hotspot_conn(&ctx.cfg.hotspot_connection, mem).await;
-        }
-        if let Some(block) = mem.gate.block() {
-            let msg = match block {
-                HotspotBlock::NoWifiDevice => {
-                    "offline, but no Wi-Fi device: hotspot unusable".into()
-                }
-                HotspotBlock::NoConnection => format!(
-                    "offline, but hotspot connection {:?} missing (README setup)",
-                    ctx.cfg.hotspot_connection
-                ),
-            };
+        if let Some(block) = hotspot_block(ctx, &wifi, mem).await {
+            let msg = format!("offline: {block}");
             if ctx.status.borrow().error.as_deref() != Some(msg.as_str()) {
-                debug!(?block, "offline: not asking the phone");
+                info!("not asking the phone: {block}");
             }
             ctx.set(|s| s.error = Some(msg));
             continue;
@@ -600,53 +571,60 @@ async fn idle(ctx: &Ctx, mem: &mut IdleMemory) {
     }
 }
 
-async fn activate(ctx: &Ctx, epoch: u64) -> Result<()> {
-    let snap = ctx.nm.snapshot().await?;
-    if ctx.on_hotspot(&snap) {
+/// Returns false when a Wi-Fi with internet came up before the hotspot did.
+async fn activate(ctx: &Ctx, epoch: u64) -> Result<bool> {
+    let wifi = ctx.net.wifi().await;
+    if ctx.on_hotspot(&wifi) {
         ctx.mode(Mode::Hotspot);
-        return Ok(());
+        return Ok(true);
     }
     ctx.set(|s| {
         s.mode = Mode::Activating;
         s.offline_secs = None;
         s.error = None;
     });
-    info!("offline: asking the phone");
-    drop_dead_wifi(&snap).await;
+    match wifi.connected() {
+        Some(n) => info!(
+            "Wi-Fi {:?} has no internet: asking the phone, its hotspot replaces it",
+            n.ssid
+        ),
+        None => info!("offline: asking the phone"),
+    }
     ctx.phone.send(Cmd::On, Duration::from_secs(10)).await?;
     check(ctx, epoch)?;
-    if !try_hotspot(ctx, epoch, Duration::from_secs(45)).await? {
-        if ctx.phone.link().state.is_some_and(|s| s.error) {
-            warn!("phone reports a failed hotspot command (see its app log)");
+    match try_hotspot(ctx, epoch, Duration::from_secs(45)).await? {
+        Join::Hotspot => {}
+        Join::OtherWifi => {
+            info!("Wi-Fi with internet came up meanwhile: phone off");
+            if let Err(e) = ctx.phone.send(Cmd::Off, Duration::from_secs(10)).await {
+                warn!("phone off: {e:#}");
+            }
+            return Ok(false);
         }
-        bail!("phone gave no hotspot");
+        Join::Failed => {
+            if ctx.phone.link().state.is_some_and(|s| s.error) {
+                warn!("phone reports a failed hotspot command (see its app log)");
+            }
+            bail!("phone gave no hotspot");
+        }
     }
     ctx.mode(Mode::Hotspot);
-    ctx.nm.recheck().await;
     info!("on the phone's hotspot");
-    Ok(())
+    Ok(true)
 }
 
-/// Wi-Fi that's connected without internet (captive portal) would keep the default route.
-async fn drop_dead_wifi(snap: &Snapshot) {
-    if snap.online {
-        return;
-    }
-    for c in snap.active.iter().filter(|c| c.kind == "802-11-wireless") {
-        info!("dropping Wi-Fi without internet: {}", c.id);
-        if let Err(e) = net::down(&c.id).await {
-            warn!("{e:#}");
-        }
-    }
+enum Join {
+    Hotspot,
+    OtherWifi,
+    Failed,
 }
 
-/// Waits (≤20 s) for the phone's hotspot flag, then joins, rescanning between tries.
-async fn try_hotspot(ctx: &Ctx, epoch: u64, within: Duration) -> Result<bool> {
+/// Waits (≤10 s) for the phone's hotspot flag, then joins, with a fresh scan between tries.
+async fn try_hotspot(ctx: &Ctx, epoch: u64, within: Duration) -> Result<Join> {
     let hotspot = ctx.cfg.hotspot_connection.as_str();
     let start = Instant::now();
     let deadline = start + within;
-    // The phone's hotspot is up ~3 s after "on". The connection probes its SSID directly
-    // (hidden = yes), so no waiting for a scan that lists it.
+    // The phone's hotspot is up ~3 s after "on": scanning before the flag finds nothing.
     let flag = ctx
         .phone
         .wait_for(Duration::from_secs(10), |s| s.hotspot)
@@ -662,15 +640,18 @@ async fn try_hotspot(ctx: &Ctx, epoch: u64, within: Duration) -> Result<bool> {
             start.elapsed().as_secs_f32()
         );
     }
+    if ctx.net.online().await && !ctx.on_hotspot(&ctx.net.wifi().await) {
+        return Ok(Join::OtherWifi);
+    }
     for attempt in 1.. {
         check(ctx, epoch)?;
-        match net::up(hotspot, 10).await {
+        match ctx.net.join(hotspot, HOTSPOT_JOIN).await {
             Ok(()) => {
                 info!(
                     "hotspot up (attempt {attempt}, {:.1}s after on)",
                     start.elapsed().as_secs_f32()
                 );
-                return Ok(true);
+                return Ok(Join::Hotspot);
             }
             Err(e) => {
                 warn!("hotspot up (attempt {attempt}): {e:#}");
@@ -682,12 +663,22 @@ async fn try_hotspot(ctx: &Ctx, epoch: u64, within: Duration) -> Result<bool> {
                     );
                     break;
                 }
-                net::rescan().await;
-                sleep(Duration::from_secs(1)).await;
+                rescan(ctx).await;
             }
         }
     }
-    Ok(false)
+    Ok(Join::Failed)
+}
+
+/// One try at the hotspot: scan, connect and DHCP.
+const HOTSPOT_JOIN: Duration = Duration::from_secs(20);
+
+/// iwd keeps a network that's gone listed for 30 s: look again before the next try.
+async fn rescan(ctx: &Ctx) {
+    sleep(Duration::from_secs(1)).await;
+    if let Err(e) = ctx.net.scan().await {
+        debug!("rescan: {e:#}");
+    }
 }
 
 /// On the phone until a known Wi-Fi works again, the hotspot drops, or pause/sleep.
@@ -695,24 +686,40 @@ async fn on_phone(ctx: &Ctx, epoch: u64) -> Result<()> {
     let hotspot = ctx.cfg.hotspot_connection.as_str();
     let mut tried: HashSet<String> = HashSet::new();
     let mut last_scan = Instant::now();
+    let mut gone: Option<Instant> = None;
     loop {
         sleep(Duration::from_secs(1)).await;
         check(ctx, epoch)?;
-        let snap = ctx.nm.snapshot().await?;
-        if !ctx.on_hotspot(&snap) {
-            warn!(online = snap.online, "phone connection gone");
+        let wifi = ctx.net.wifi().await;
+        if !ctx.on_hotspot(&wifi) {
+            let since = *gone.get_or_insert_with(|| {
+                info!(?wifi, "hotspot connection dropped");
+                Instant::now()
+            });
+            let phone_up = ctx.phone.link().state.is_none_or(|s| s.hotspot);
+            if phone_up && wifi.connected().is_none() && since.elapsed() < logic::HOTSPOT_REJOIN {
+                continue; // iwd rejoins it by itself
+            }
+            warn!(phone_up, "phone connection gone");
             if let Err(e) = ctx.phone.send(Cmd::Off, Duration::from_secs(5)).await {
                 debug!("phone off after the hotspot dropped: {e:#}");
             }
             return Ok(()); // idle: asks again if still offline
+        }
+        if let Some(since) = gone.take() {
+            info!(
+                after_ms = since.elapsed().as_millis() as u64,
+                "back on the hotspot"
+            );
         }
         ctx.mode(Mode::Hotspot);
 
         if last_scan.elapsed() >= Duration::from_secs(60) {
             last_scan = Instant::now();
             let mut exclude: Vec<&str> = vec![hotspot];
+            exclude.extend(ctx.cfg.ignore_ssids.iter().map(String::as_str));
             exclude.extend(tried.iter().map(String::as_str));
-            match net::known_wifi_in_range(&exclude, &ctx.cfg.ignore_ssids).await {
+            match ctx.net.known_wifi(&exclude, net::DECENT_SIGNAL).await {
                 Ok(Some(id)) => {
                     // Each network gets one try per session: no flapping between hotspot and bad Wi-Fi.
                     tried.insert(id.clone());
@@ -735,13 +742,14 @@ async fn on_phone(ctx: &Ctx, epoch: u64) -> Result<()> {
 async fn try_known_wifi(ctx: &Ctx, epoch: u64, id: &str) -> Result<bool> {
     info!("known Wi-Fi in range: trying {id}");
     let t = Instant::now();
-    match net::up(id, 20).await {
+    match ctx.net.join(id, Duration::from_secs(20)).await {
         Ok(()) => {
-            ctx.nm.recheck().await;
             for _ in 0..15 {
                 check(ctx, epoch)?;
-                let snap = ctx.nm.snapshot().await?;
-                if snap.online && snap.is_active(id) {
+                if !ctx.net.wifi().await.is_on(id) {
+                    break;
+                }
+                if ctx.net.online().await {
                     debug!(elapsed_ms = t.elapsed().as_millis() as u64, "{id}: online");
                     return Ok(true);
                 }
@@ -750,8 +758,13 @@ async fn try_known_wifi(ctx: &Ctx, epoch: u64, id: &str) -> Result<bool> {
         }
         Err(e) => warn!("{id} up: {e:#}"),
     }
+    check(ctx, epoch)?;
     warn!("{id} has no internet: back to the hotspot");
-    if let Err(e) = net::up(&ctx.cfg.hotspot_connection, 20).await {
+    if let Err(e) = ctx
+        .net
+        .join(&ctx.cfg.hotspot_connection, Duration::from_secs(20))
+        .await
+    {
         warn!("hotspot back up: {e:#}");
     }
     Ok(false)
@@ -782,10 +795,10 @@ async fn link_events(ctx: Arc<Ctx>) {
 async fn periodic_upload(ctx: Arc<Ctx>) {
     loop {
         sleep(Duration::from_secs(10 * 60)).await;
-        match ctx.nm.snapshot().await {
-            Ok(s) if s.online => ctx.uploader.trigger(Reason::Periodic),
-            Ok(_) => debug!("periodic upload skipped: offline"),
-            Err(e) => debug!("periodic upload skipped: NetworkManager: {e:#}"),
+        if ctx.net.online().await {
+            ctx.uploader.trigger(Reason::Periodic);
+        } else {
+            debug!("periodic upload skipped: offline");
         }
     }
 }
@@ -1258,82 +1271,60 @@ async fn restart_kdeconnectd_for_bt(
     ctx.tailscale_poke.notify_one();
 }
 
-/// Pokes the update check on every network (re)connect.
+/// Routes and Wi-Fi are looked at this often for the reconnect and Wi-Fi watchers.
+const NET_POLL: Duration = Duration::from_secs(2);
+
+/// Pokes the update check on every network (re)connect: other default routes, or internet that
+/// came back (portal login).
 async fn reconnect_watch(ctx: Arc<Ctx>, reconnected: Arc<tokio::sync::Notify>) {
+    // The startup check covers the network the daemon starts on.
+    let mut last = ctx.net.internet().await;
     loop {
-        let res: Result<()> = async {
-            let events = ctx.nm.reconnects().await?;
-            pin_mut!(events);
-            // Each property stream starts with its current value: the startup check covers those.
-            let start = std::time::Instant::now();
-            while events.next().await.is_some() {
-                if start.elapsed() > Duration::from_secs(5) {
-                    debug!("network (re)connected: update check, pending uploads, tailscale");
-                    reconnected.notify_one();
-                    ctx.uploader.retry();
-                    ctx.tailscale_poke.notify_one();
-                } else {
-                    trace!("reconnect watch: initial value");
-                }
-            }
-            bail!("NM watch ended")
+        sleep(NET_POLL).await;
+        let now = ctx.net.internet().await;
+        if now == last {
+            continue;
         }
-        .await;
-        if let Err(e) = res {
-            warn!("reconnect watch: {e:#}");
+        if let Some(routes) = &now {
+            debug!(
+                ?routes,
+                "network (re)connected: update check, pending uploads, tailscale"
+            );
+            reconnected.notify_one();
+            ctx.uploader.retry();
+            ctx.tailscale_poke.notify_one();
         }
-        sleep(Duration::from_secs(30)).await;
+        last = now;
     }
 }
 
 /// The phone's KDE Connect keeps a dead TCP link "connected" for ~15 min after the laptop leaves
 /// its network; tell it over Bluetooth whenever the Wi-Fi connection goes away.
 async fn wifi_guard(ctx: Arc<Ctx>) {
-    // No Wi-Fi device logged (info once); re-checked every round, e.g. a USB dongle later.
-    let mut no_device = false;
+    if !ctx.laptop {
+        return;
+    }
+    let mut prev: Option<net::Network> = None;
     loop {
-        let res: Result<()> = async {
-            let Some(changes) = ctx.nm.wifi_connections().await? else {
-                if no_device {
-                    debug!("wifi watch: still no Wi-Fi device");
-                } else {
-                    info!("wifi watch: no Wi-Fi device, re-checking every 30 s");
-                    no_device = true;
-                }
-                return Ok(());
-            };
-            if std::mem::take(&mut no_device) {
-                info!("wifi watch: Wi-Fi device appeared");
-            }
-            pin_mut!(changes);
-            let Some(mut prev) = changes.next().await else {
-                bail!("no Wi-Fi state");
-            };
-            debug!(wifi = name(&prev.1), "wifi watch started");
-            while let Some(new) = changes.next().await {
-                debug!(
-                    from = name(&prev.1),
-                    to = name(&new.1),
-                    left = logic::wifi_left(&prev.0, &new.0),
-                    "wifi connection changed"
-                );
-                if logic::wifi_left(&prev.0, &new.0) {
+        let wifi = ctx.net.wifi().await;
+        // No answer from iwd says nothing about the connection.
+        if !matches!(wifi, Wifi::Unavailable(_)) {
+            let new = wifi.connected().cloned();
+            if new != prev {
+                let ssid =
+                    |n: &Option<net::Network>| n.as_ref().map_or("none".into(), |n| n.ssid.clone());
+                let change = format!("{} → {}", ssid(&prev), ssid(&new));
+                info!("Wi-Fi: {change}");
+                ctx.net.recheck().await;
+                let path = |n: &Option<net::Network>| n.as_ref().map(|n| n.path.to_string());
+                if logic::wifi_left(path(&prev).as_deref(), path(&new).as_deref()) {
                     ctx.tailscale_poke.notify_one();
-                    let (old, new) = (name(&prev.1), name(&new.1));
-                    tokio::spawn(tell_net_changed(ctx.clone(), format!("{old} → {new}")));
+                    tokio::spawn(tell_net_changed(ctx.clone(), change));
                 }
                 prev = new;
             }
-            bail!("Wi-Fi watch ended")
         }
-        .await;
-        match res {
-            Ok(()) => {}
-            // `idle` reports it.
-            Err(e) if net::nm_missing(&e) => debug!("wifi watch: {e:#}"),
-            Err(e) => warn!("wifi watch: {e:#}"),
-        }
-        sleep(Duration::from_secs(30)).await;
+        sleep(NET_POLL).await;
     }
 }
 
@@ -1659,10 +1650,6 @@ async fn ts_kde(ctx: &Ctx, ts: &mut Ts) -> Result<()> {
         ts.nudged_at = Some(Instant::now());
     }
     Ok(())
-}
-
-fn name(id: &str) -> &str {
-    if id.is_empty() { "none" } else { id }
 }
 
 /// Fire and forget: a dropped Wi-Fi isn't worth queueing for a phone that's out of reach.
@@ -2148,6 +2135,12 @@ async fn selftest_link(ctx: &Ctx) -> Vec<Step> {
 /// Selftest c, inside the daemon: holds the auto logic, turns the hotspot on, joins it, checks
 /// internet, turns it off and rejoins the previous Wi-Fi. Restores also on error/timeout.
 async fn selftest_hotspot(ctx: &Arc<Ctx>) -> Vec<Step> {
+    if !ctx.laptop {
+        return vec![Step::skip(
+            "hotspot test",
+            "no battery: never uses the hotspot",
+        )];
+    }
     if ctx.hold.send_replace(true) {
         return vec![Step::fail(
             "hotspot test",
@@ -2162,20 +2155,16 @@ async fn selftest_hotspot(ctx: &Arc<Ctx>) -> Vec<Step> {
     sleep(Duration::from_millis(1500)).await;
     let hotspot = ctx.cfg.hotspot_connection.clone();
     let mut steps = Vec::new();
-    let (was_on_hotspot, previous) = match ctx.nm.snapshot().await {
-        Ok(snap) => (
-            ctx.on_hotspot(&snap),
-            snap.active
-                .iter()
-                .find(|c| c.kind == "802-11-wireless" && c.id != hotspot)
-                .map(|c| c.id.clone()),
-        ),
-        Err(e) => {
-            warn!("selftest: NetworkManager: {e:#}");
-            steps.push(Step::fail("NetworkManager", None, format!("{e:#}")));
-            (false, None)
-        }
-    };
+    let wifi = ctx.net.wifi().await;
+    if let Some(e) = wifi.problem() {
+        warn!("selftest: {e}");
+        steps.push(Step::fail("Wi-Fi", None, e));
+    }
+    let was_on_hotspot = ctx.on_hotspot(&wifi);
+    let previous = wifi
+        .connected()
+        .filter(|_| !was_on_hotspot)
+        .map(|n| n.ssid.clone());
     debug!(was_on_hotspot, previous = ?previous, "selftest: network before");
     steps.push(Step::pass(
         "before",
@@ -2209,17 +2198,16 @@ async fn selftest_hotspot(ctx: &Arc<Ctx>) -> Vec<Step> {
                 .await
                 .map(|()| "sent".into()),
         ));
-        // Usually gone already with the phone's hotspot: an error is expected.
-        if let Err(e) = net::down(&hotspot).await {
-            debug!("selftest: hotspot down: {e:#}");
-        }
         match &previous {
             Some(p) => {
                 let t = Instant::now();
                 steps.push(Step::timed(
                     "restore",
                     t,
-                    net::up(p, 20).await.map(|()| format!("back on {p:?}")),
+                    ctx.net
+                        .join(p, Duration::from_secs(20))
+                        .await
+                        .map(|()| format!("back on {p:?}")),
                 ));
             }
             None => steps.push(Step::skip("restore", "no Wi-Fi before")),
@@ -2262,13 +2250,12 @@ async fn hotspot_steps(ctx: &Ctx, hotspot: &str, already: bool, steps: &mut Vec<
         let t = Instant::now();
         let mut res = Err(anyhow::anyhow!("not tried"));
         for attempt in 1..=3 {
-            res = net::up(hotspot, 10).await;
+            res = ctx.net.join(hotspot, HOTSPOT_JOIN).await;
             match &res {
                 Ok(()) => break,
                 Err(e) => warn!("selftest: hotspot up (attempt {attempt}): {e:#}"),
             }
-            net::rescan().await;
-            sleep(Duration::from_secs(1)).await;
+            rescan(ctx).await;
         }
         let failed = res.is_err();
         steps.push(Step::timed(
@@ -2281,16 +2268,14 @@ async fn hotspot_steps(ctx: &Ctx, hotspot: &str, already: bool, steps: &mut Vec<
         }
     }
     let t = Instant::now();
-    let mut last = anyhow::anyhow!("not tried");
     loop {
-        match tokio::task::spawn_blocking(internet_check).await {
-            Ok(Ok(())) => {
-                steps.push(Step::pass("internet", Some(t), format!("GET {CHECK_URL}")));
+        let last = match net::probe().await {
+            Ok(url) => {
+                steps.push(Step::pass("internet", Some(t), format!("GET {url}")));
                 break;
             }
-            Ok(Err(e)) => last = e,
-            Err(e) => last = e.into(),
-        }
+            Err(e) => e,
+        };
         trace!("selftest: internet check: {last:#}");
         if t.elapsed() > Duration::from_secs(15) {
             warn!("selftest: no internet over the hotspot: {last:#}");
@@ -2303,26 +2288,6 @@ async fn hotspot_steps(ctx: &Ctx, hotspot: &str, already: bool, steps: &mut Vec<
         "selftest: internet check done after {} ms",
         t.elapsed().as_millis()
     );
-}
-
-/// Arch's NetworkManager connectivity check.
-const CHECK_URL: &str = "http://ping.archlinux.org/nm-check.txt";
-
-fn internet_check() -> Result<()> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .build()
-        .into();
-    let body = agent
-        .get(CHECK_URL)
-        .call()
-        .with_context(|| format!("GET {CHECK_URL}"))?
-        .body_mut()
-        .read_to_string()?;
-    if !body.contains("NetworkManager is online") {
-        bail!("GET {CHECK_URL}: unexpected answer (captive portal?)");
-    }
-    Ok(())
 }
 
 #[cfg(test)]

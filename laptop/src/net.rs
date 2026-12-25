@@ -1,453 +1,577 @@
-//! NetworkManager: state over D-Bus (polled; Wi-Fi device changes as events), actions via nmcli.
+//! Wi-Fi through iwd (D-Bus), default routes from the kernel, internet by an own HTTP check.
+//! iwd only authenticates; systemd-networkd does the addresses and routes by itself.
 
+use crate::logic::InternetCheck;
 use anyhow::{Context, Result, bail};
-use futures::{Stream, StreamExt};
+use serde::Serialize;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
-use tracing::{debug, trace};
-use zbus::proxy::CacheProperties;
-use zbus::zvariant::OwnedObjectPath;
+use tokio::time::sleep;
+use tracing::{debug, info, trace};
+use zbus::proxy::{CacheProperties, MethodFlags};
+use zbus::zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath, OwnedValue, Value};
 
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager",
-    default_service = "org.freedesktop.NetworkManager",
-    default_path = "/org/freedesktop/NetworkManager"
-)]
-trait NetworkManager {
-    #[zbus(property)]
-    fn connectivity(&self) -> zbus::Result<u32>;
-    #[zbus(property)]
-    fn state(&self) -> zbus::Result<u32>;
-    #[zbus(property)]
-    fn active_connections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
-    #[zbus(property)]
-    fn primary_connection(&self) -> zbus::Result<OwnedObjectPath>;
-    fn check_connectivity(&self) -> zbus::Result<u32>;
-    fn get_devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
-    fn get_device_by_ip_iface(&self, iface: &str) -> zbus::Result<OwnedObjectPath>;
-}
+const IWD: &str = "net.connman.iwd";
+const STATION: &str = "net.connman.iwd.Station";
+const DEVICE: &str = "net.connman.iwd.Device";
+const NETWORK: &str = "net.connman.iwd.Network";
+const KNOWN_NETWORK: &str = "net.connman.iwd.KnownNetwork";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager.Device",
-    default_service = "org.freedesktop.NetworkManager"
-)]
-trait Device {
-    #[zbus(property)]
-    fn device_type(&self) -> zbus::Result<u32>;
-    #[zbus(property)]
-    fn state(&self) -> zbus::Result<u32>;
-    #[zbus(property)]
-    fn active_connection(&self) -> zbus::Result<OwnedObjectPath>;
-}
+/// iwd answers these at once; anything slower means it hangs.
+const CALL: Duration = Duration::from_secs(5);
+/// All bands, one subset after the other.
+const SCAN: Duration = Duration::from_secs(15);
+const POLL: Duration = Duration::from_millis(250);
 
-#[zbus::proxy(
-    interface = "org.freedesktop.NetworkManager.Connection.Active",
-    default_service = "org.freedesktop.NetworkManager"
-)]
-trait ActiveConnection {
-    #[zbus(property)]
-    fn id(&self) -> zbus::Result<String>;
-    #[zbus(property, name = "Type")]
-    fn kind(&self) -> zbus::Result<String>;
-    #[zbus(property)]
-    fn state(&self) -> zbus::Result<u32>;
-}
+/// Weakest signal worth leaving the hotspot for, in iwd's 0.01 dBm.
+pub const DECENT_SIGNAL: i16 = -7600;
+/// Any signal at all: iwd may still join it by itself.
+pub const ANY_SIGNAL: i16 = i16::MIN;
 
-const CONNECTIVITY_UNKNOWN: u32 = 0;
-const CONNECTIVITY_FULL: u32 = 4;
-const NM_STATE_CONNECTING: u32 = 40;
-const NM_STATE_CONNECTED_GLOBAL: u32 = 70;
-const ACTIVE_ACTIVATING: u32 = 1;
-const DEVICE_TYPE_WIFI: u32 = 2;
-/// NMDeviceState: 0 unknown, 10 unmanaged; 20 (unavailable, e.g. radio off) and up = NM drives it.
-const DEVICE_STATE_UNMANAGED: u32 = 10;
+type Props = HashMap<String, OwnedValue>;
+type Objects = HashMap<OwnedObjectPath, HashMap<String, Props>>;
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Snapshot {
-    /// Full internet (NM connectivity check, or NM's global state if checks are disabled).
-    pub online: bool,
-    /// NM is busy bringing something up; don't judge connectivity yet.
-    pub connecting: bool,
-    /// Active NM connections.
-    pub active: Vec<ActiveConn>,
-    /// NM manages a Wi-Fi device: without one the phone's hotspot can't be joined.
-    pub wifi_device: bool,
-    /// Interface with a default route that NM doesn't manage (e.g. wired via systemd-networkd):
-    /// internet NM can't see. Only looked up while NM itself says offline.
-    pub unmanaged_uplink: Option<String>,
+/// What iwd says about the Wi-Fi device.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wifi {
+    /// iwd can't be used: not running, no permission, hanging.
+    Unavailable(String),
+    /// No device in station mode: none there, radio off, or still coming back after resume.
+    NoDevice,
+    Station(Station),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ActiveConn {
-    pub id: String,
-    /// NM type, e.g. "802-11-wireless", "bluetooth", "802-3-ethernet"
-    pub kind: String,
+pub struct Station {
+    pub iface: String,
+    /// iwd's: connected, disconnected, connecting, disconnecting, roaming.
+    state: String,
+    /// Network it is on or connecting to.
+    network: Option<Network>,
+    /// networkd has set a default route through it (DHCP done).
+    routed: bool,
 }
 
-impl Snapshot {
-    pub fn is_active(&self, id: &str) -> bool {
-        self.active.iter().any(|a| a.id == id)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Network {
+    pub path: OwnedObjectPath,
+    pub ssid: String,
+}
+
+impl Wifi {
+    pub fn station(&self) -> Option<&Station> {
+        match self {
+            Wifi::Station(s) => Some(s),
+            _ => None,
+        }
     }
 
-    /// Internet by NM's judgement, or via an uplink NM doesn't manage.
-    pub fn has_internet(&self) -> bool {
-        self.online || self.unmanaged_uplink.is_some()
+    /// The network the laptop is on (not one it is still connecting to).
+    pub fn connected(&self) -> Option<&Network> {
+        self.station()
+            .filter(|s| matches!(s.state.as_str(), "connected" | "roaming"))?
+            .network
+            .as_ref()
+    }
+
+    pub fn is_on(&self, ssid: &str) -> bool {
+        self.connected().is_some_and(|n| n.ssid == ssid)
+    }
+
+    /// Busy getting online (authentication or DHCP): don't judge connectivity yet.
+    pub fn connecting(&self) -> bool {
+        self.station().is_some_and(|s| s.state == "connecting")
+            || (self.connected().is_some() && self.station().is_some_and(|s| !s.routed))
+    }
+
+    /// Why the phone's hotspot can't be joined.
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            Wifi::Unavailable(e) => Some(e.clone()),
+            Wifi::NoDevice => Some("no Wi-Fi device in iwd (radio off?)".into()),
+            Wifi::Station(_) => None,
+        }
     }
 }
 
-/// Nobody owns NetworkManager's bus name and D-Bus can't start it: not installed, or not running.
-pub fn nm_missing(e: &anyhow::Error) -> bool {
-    use zbus::fdo::Error as Fdo;
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DefaultRoute {
+    pub iface: String,
+    gateway: String,
+    /// IPv4 only: IPv6 metrics aren't comparable to them.
+    metric: Option<u32>,
+}
+
+/// Where the station was last found. Its path and interface name change over a resume.
+struct Found {
+    path: OwnedObjectPath,
+    iface: String,
+    network: Option<Network>,
+}
+
+pub struct Net {
+    bus: zbus::Connection,
+    found: Mutex<Option<Found>>,
+    internet: tokio::sync::Mutex<InternetCheck<Vec<DefaultRoute>>>,
+}
+
+fn error_name(e: &anyhow::Error) -> Option<&str> {
     e.chain()
-        .any(|cause| match cause.downcast_ref::<zbus::Error>() {
-            Some(zbus::Error::FDO(e)) => {
-                matches!(**e, Fdo::ServiceUnknown(_) | Fdo::NameHasNoOwner(_))
-            }
-            Some(zbus::Error::MethodError(name, ..)) => matches!(
-                name.as_str(),
-                "org.freedesktop.DBus.Error.ServiceUnknown"
-                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
-            ),
-            _ => false,
+        .find_map(|cause| match cause.downcast_ref::<zbus::Error>() {
+            Some(zbus::Error::MethodError(name, ..)) => Some(name.as_str()),
+            _ => None,
         })
 }
 
-pub struct Nm {
-    bus: zbus::Connection,
-    /// Device object path → NM device type (fixed per path): device list polled every second.
-    device_types: Mutex<HashMap<OwnedObjectPath, u32>>,
+fn unavailable(e: &anyhow::Error) -> String {
+    match error_name(e) {
+        Some(
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ) => "iwd isn't running (systemctl status iwd)".into(),
+        Some("org.freedesktop.DBus.Error.AccessDenied") => {
+            "no permission to use iwd (user not in group wheel or network)".into()
+        }
+        _ => format!("iwd: {e:#}"),
+    }
 }
 
-impl Nm {
+fn text(props: &Props, key: &str) -> Option<String> {
+    match &**props.get(key)? {
+        Value::Str(s) => Some(s.to_string()),
+        Value::ObjectPath(p) => Some(p.to_string()),
+        _ => None,
+    }
+}
+
+fn flag(props: &Props, key: &str) -> bool {
+    matches!(props.get(key).map(|v| &**v), Some(Value::Bool(true)))
+}
+
+/// First station (lowest path) and its interface name.
+fn find_station(objects: &Objects) -> Option<(OwnedObjectPath, String)> {
+    objects
+        .iter()
+        .filter(|(_, ifaces)| ifaces.contains_key(STATION))
+        .filter_map(|(path, ifaces)| Some((path.clone(), text(ifaces.get(DEVICE)?, "Name")?)))
+        .min_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()))
+}
+
+/// Path of a saved network that is in the scan results.
+fn find_known(objects: &Objects, ssid: &str) -> Option<OwnedObjectPath> {
+    objects.iter().find_map(|(path, ifaces)| {
+        let n = ifaces.get(NETWORK)?;
+        (text(n, "Name")? == ssid && n.contains_key("KnownNetwork")).then(|| path.clone())
+    })
+}
+
+fn is_known(objects: &Objects, ssid: &str) -> bool {
+    objects
+        .values()
+        .filter_map(|ifaces| ifaces.get(KNOWN_NETWORK))
+        .any(|k| text(k, "Name").as_deref() == Some(ssid))
+}
+
+/// Strongest network that iwd would join by itself (saved, autoconnect on), not excluded.
+fn pick_known(
+    objects: &Objects,
+    ordered: &[(OwnedObjectPath, i16)],
+    exclude: &[&str],
+    min_signal: i16,
+) -> Option<String> {
+    ordered
+        .iter()
+        .filter(|(_, signal)| *signal >= min_signal)
+        .filter_map(|(path, signal)| {
+            let network = objects.get(path)?.get(NETWORK)?;
+            let ssid = text(network, "Name")?;
+            let known = text(network, "KnownNetwork")?;
+            let known = objects
+                .iter()
+                .find(|(p, _)| p.as_str() == known)?
+                .1
+                .get(KNOWN_NETWORK)?;
+            (flag(known, "AutoConnect") && !exclude.contains(&ssid.as_str()))
+                .then_some((*signal, ssid))
+        })
+        .max()
+        .map(|(_, ssid)| ssid)
+}
+
+impl Net {
     pub async fn new() -> Result<Self> {
         Ok(Self {
             bus: zbus::Connection::system().await.context("system bus")?,
-            device_types: Mutex::new(HashMap::new()),
+            found: Mutex::new(None),
+            internet: tokio::sync::Mutex::default(),
         })
     }
 
-    async fn manager(&self) -> Result<NetworkManagerProxy<'_>> {
-        Ok(NetworkManagerProxy::builder(&self.bus)
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await?)
-    }
-
-    pub async fn snapshot(&self) -> Result<Snapshot> {
-        let nm = self.manager().await?;
-        let connectivity = nm.connectivity().await?;
-        let state = nm.state().await?;
-        let mut snap = Snapshot {
-            online: connectivity == CONNECTIVITY_FULL
-                || (connectivity == CONNECTIVITY_UNKNOWN && state == NM_STATE_CONNECTED_GLOBAL),
-            connecting: state == NM_STATE_CONNECTING,
-            active: Vec::new(),
-            wifi_device: self.wifi_device(&nm).await?,
-            unmanaged_uplink: None,
-        };
-        if !snap.online {
-            snap.unmanaged_uplink = self.unmanaged_uplink(&nm).await;
-        }
-        for path in nm.active_connections().await? {
-            let builder = match ActiveConnectionProxy::builder(&self.bus).path(path.clone()) {
-                Ok(b) => b,
-                Err(e) => {
-                    debug!("active connection {path}: {e}");
-                    continue;
-                }
-            };
-            // Connections vanish between listing and reading; skip those.
-            let ac = match builder.cache_properties(CacheProperties::No).build().await {
-                Ok(ac) => ac,
-                Err(e) => {
-                    trace!("active connection {path} gone: {e}");
-                    continue;
-                }
-            };
-            let (id, kind, st) = match (ac.id().await, ac.kind().await, ac.state().await) {
-                (Ok(id), Ok(kind), Ok(st)) => (id, kind, st),
-                (id, kind, st) => {
-                    let e = [id.err(), kind.err(), st.err()]
-                        .into_iter()
-                        .flatten()
-                        .next();
-                    trace!("active connection {path} unreadable (gone?): {e:?}");
-                    continue;
-                }
-            };
-            snap.connecting |= st == ACTIVE_ACTIVATING;
-            snap.active.push(ActiveConn { id, kind });
-        }
-        Ok(snap)
-    }
-
-    /// NM device paths of type Wi-Fi (types cached; new paths read once).
-    async fn wifi_paths(&self, nm: &NetworkManagerProxy<'_>) -> Result<Vec<OwnedObjectPath>> {
-        let paths = nm.get_devices().await?;
-        let unknown: Vec<OwnedObjectPath> = {
-            let mut types = self.device_types.lock().unwrap_or_else(|e| e.into_inner());
-            types.retain(|p, _| paths.contains(p));
-            paths
-                .iter()
-                .filter(|p| !types.contains_key(*p))
-                .cloned()
-                .collect()
-        };
-        for path in unknown {
-            let dev = DeviceProxy::builder(&self.bus)
-                .path(path.clone())?
-                .build()
-                .await?;
-            match dev.device_type().await {
-                Ok(t) => {
-                    debug!(device = %path, device_type = t, "NetworkManager device seen");
-                    self.device_types
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(path, t);
-                }
-                // Removed between listing and reading: next poll sees it gone.
-                Err(e) => trace!("device {path} type unreadable (gone?): {e}"),
-            }
-        }
-        let types = self.device_types.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(paths
-            .into_iter()
-            .filter(|p| types.get(p) == Some(&DEVICE_TYPE_WIFI))
-            .collect())
-    }
-
-    /// Some Wi-Fi device is managed by NM (unmanaged ones, e.g. iwd's, are useless to nmcli).
-    async fn wifi_device(&self, nm: &NetworkManagerProxy<'_>) -> Result<bool> {
-        for path in self.wifi_paths(nm).await? {
-            let dev = DeviceProxy::builder(&self.bus)
-                .path(path.clone())?
+    async fn call<B, R>(
+        &self,
+        path: &str,
+        interface: &str,
+        method: &str,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<R>
+    where
+        B: Serialize + DynamicType,
+        R: for<'d> DynamicDeserialize<'d>,
+    {
+        let t = Instant::now();
+        let res = tokio::time::timeout(timeout, async {
+            zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&self.bus)
+                .destination(IWD)?
+                .path(path)?
+                .interface(interface)?
                 .cache_properties(CacheProperties::No)
                 .build()
-                .await?;
-            match dev.state().await {
-                Ok(st) if device_managed(st) => return Ok(true),
-                Ok(st) => trace!(device = %path, state = st, "Wi-Fi device not managed"),
-                Err(e) => trace!("Wi-Fi device {path} state unreadable (gone?): {e}"),
-            }
-        }
-        Ok(false)
+                .await?
+                // A stopped iwd stays stopped.
+                .call_with_flags(method, MethodFlags::NoAutoStart.into(), body)
+                .await
+        })
+        .await;
+        trace!(
+            path,
+            method,
+            elapsed_ms = t.elapsed().as_millis() as u64,
+            "iwd call"
+        );
+        let name = method.rsplit('.').next().unwrap_or(method);
+        res.with_context(|| format!("{name}: no answer in {} s", timeout.as_secs()))?
+            .with_context(|| name.to_string())?
+            .with_context(|| format!("{name}: empty reply"))
     }
 
-    /// First default-route interface (kernel main table) that NM doesn't manage.
-    async fn unmanaged_uplink(&self, nm: &NetworkManagerProxy<'_>) -> Option<String> {
-        let mut ifaces = Vec::new();
-        for (file, parse) in [
-            (
-                "/proc/net/route",
-                default_ifaces_v4 as fn(&str) -> Vec<String>,
-            ),
-            ("/proc/net/ipv6_route", default_ifaces_v6),
-        ] {
-            match tokio::fs::read_to_string(file).await {
-                Ok(text) => ifaces.extend(parse(&text)),
-                Err(e) => debug!("{file}: {e}"),
-            }
-        }
-        for iface in ifaces {
-            let managed = match nm.get_device_by_ip_iface(&iface).await {
-                Ok(path) => {
-                    let st = async {
-                        DeviceProxy::builder(&self.bus)
-                            .path(path)?
-                            .cache_properties(CacheProperties::No)
-                            .build()
-                            .await?
-                            .state()
-                            .await
-                    }
-                    .await;
-                    match st {
-                        Ok(st) => device_managed(st),
-                        Err(e) => {
-                            debug!("{iface}: NM device state unreadable, assuming managed: {e}");
-                            true
-                        }
-                    }
-                }
-                // NM doesn't know the interface at all (UnknownDevice).
-                Err(e) => {
-                    trace!("{iface}: not an NM device: {e}");
-                    false
-                }
-            };
-            trace!(iface, managed, "default route");
-            if !managed {
-                return Some(iface);
-            }
-        }
-        None
+    async fn objects(&self) -> Result<Objects> {
+        self.call(
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            &(),
+            CALL,
+        )
+        .await
     }
 
-    /// Fires on every (re)connect: primary connection changed or connectivity became full.
-    /// Includes the initial values once.
-    pub async fn reconnects(&self) -> Result<impl Stream<Item = ()> + '_> {
-        let nm = NetworkManagerProxy::new(&self.bus).await?;
-        let primary = nm.receive_primary_connection_changed().await.map(|_| ());
-        let full = nm
-            .receive_connectivity_changed()
+    async fn properties(&self, path: &str, interface: &str) -> Result<Props> {
+        self.call(path, PROPERTIES, "GetAll", &(interface,), CALL)
             .await
-            .filter_map(|c| async move {
-                match c.get().await {
-                    Ok(v) => (v == CONNECTIVITY_FULL).then_some(()),
-                    Err(e) => {
-                        debug!("connectivity change unreadable: {e}");
-                        None
-                    }
-                }
-            });
-        Ok(futures::stream::select(primary, full))
     }
 
-    /// The Wi-Fi device's active connection as `(object path, id)`, now and on every change.
-    /// Path "/" (id empty) = not connected. None: no Wi-Fi device.
-    pub async fn wifi_connections(
-        &self,
-    ) -> Result<Option<impl Stream<Item = (String, String)> + '_>> {
-        let nm = self.manager().await?;
-        let Some(path) = self.wifi_paths(&nm).await?.into_iter().next() else {
+    pub async fn wifi(&self) -> Wifi {
+        match self.read_station().await {
+            Ok(Some(s)) => Wifi::Station(s),
+            Ok(None) => Wifi::NoDevice,
+            Err(e) => Wifi::Unavailable(unavailable(&e)),
+        }
+    }
+
+    async fn read_station(&self) -> Result<Option<Station>> {
+        let Some((path, props)) = self.station().await? else {
             return Ok(None);
         };
-        let dev = DeviceProxy::builder(&self.bus).path(path)?.build().await?;
-        debug!(device = %dev.inner().path(), "watching Wi-Fi device");
-        let changes = dev.receive_active_connection_changed().await;
-        Ok(Some(changes.then(move |c| async move {
-            let path = match c.get().await {
-                Ok(p) => p,
-                Err(e) => {
-                    debug!("Wi-Fi active connection unreadable, assuming none: {e}");
-                    return ("/".to_string(), String::new());
-                }
-            };
-            let id = self.active_id(&path).await.unwrap_or_else(|| "?".into());
-            (path.to_string(), id)
-        })))
+        let network = match text(&props, "ConnectedNetwork") {
+            Some(p) => self.network(&path, &p).await?,
+            None => None,
+        };
+        let Some(iface) = self.with_found(|f| f.iface.clone()) else {
+            return Ok(None);
+        };
+        Ok(Some(Station {
+            state: text(&props, "State").unwrap_or_default(),
+            network,
+            routed: default_routes().await.iter().any(|r| r.iface == iface),
+            iface,
+        }))
     }
 
-    async fn active_id(&self, path: &OwnedObjectPath) -> Option<String> {
-        if path.as_str() == "/" {
-            return Some(String::new());
-        }
-        let res: Result<String> = async {
-            let ac = ActiveConnectionProxy::builder(&self.bus)
-                .path(path.clone())?
-                .cache_properties(CacheProperties::No)
-                .build()
-                .await?;
-            Ok(ac.id().await?)
-        }
-        .await;
-        res.map_err(|e| debug!("active connection {path}: id unreadable: {e:#}"))
-            .ok()
+    fn with_found<T>(&self, f: impl FnOnce(&mut Found) -> T) -> Option<T> {
+        self.found
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(f)
     }
 
-    /// Ask NM to re-run its connectivity check now (it otherwise waits up to 5 min).
-    pub async fn recheck(&self) {
-        let res =
-            async { Ok::<_, anyhow::Error>(self.manager().await?.check_connectivity().await?) }
-                .await;
-        match res {
-            Ok(c) => debug!(connectivity = c, "NetworkManager connectivity rechecked"),
-            Err(e) => debug!("NetworkManager connectivity recheck: {e:#}"),
+    /// The station's path and properties, looked up again when it moved.
+    async fn station(&self) -> Result<Option<(OwnedObjectPath, Props)>> {
+        let cached = self
+            .with_found(|f| (f.path.clone(), f.iface.clone()))
+            .filter(|(_, iface)| Path::new("/sys/class/net").join(iface).exists());
+        if let Some((path, _)) = cached {
+            match self.properties(&path, STATION).await {
+                Ok(props) => return Ok(Some((path, props))),
+                Err(e) => debug!(%path, "Wi-Fi station moved, looking it up again: {e:#}"),
+            }
         }
+        let found = match self.objects().await {
+            Ok(objects) => find_station(&objects).map(|(path, iface)| {
+                info!(%path, iface, "Wi-Fi station found");
+                let props = objects[&path][STATION]
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.try_clone().ok()?)))
+                    .collect();
+                (path, iface, props)
+            }),
+            Err(e) => {
+                *self.found.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(e);
+            }
+        };
+        *self.found.lock().unwrap_or_else(|e| e.into_inner()) =
+            found.as_ref().map(|(path, iface, _)| Found {
+                path: path.clone(),
+                iface: iface.clone(),
+                network: None,
+            });
+        Ok(found.map(|(path, _, props)| (path, props)))
     }
-}
 
-async fn nmcli(args: &[&str], timeout: Duration) -> Result<String> {
-    let t = Instant::now();
-    let out = tokio::time::timeout(
-        timeout,
-        Command::new("nmcli").args(args).kill_on_drop(true).output(),
-    )
-    .await
-    .with_context(|| format!("nmcli {} timed out", args.join(" ")))??;
-    trace!(
-        args = %args.join(" "),
-        status = %out.status,
-        elapsed_ms = t.elapsed().as_millis() as u64,
-        "nmcli"
-    );
-    if !out.status.success() {
-        bail!(
-            "nmcli {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+    async fn network(&self, station: &OwnedObjectPath, path: &str) -> Result<Option<Network>> {
+        let cached = self
+            .with_found(|f| f.network.clone())
+            .flatten()
+            .filter(|n| n.path.as_str() == path);
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        let props = match self.properties(path, NETWORK).await {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(path, "network gone while reading it: {e:#}");
+                return Ok(None);
+            }
+        };
+        let network = Network {
+            path: OwnedObjectPath::try_from(path)?,
+            ssid: text(&props, "Name").unwrap_or_default(),
+        };
+        self.with_found(|f| {
+            if f.path == *station {
+                f.network = Some(network.clone());
+            }
+        });
+        Ok(Some(network))
+    }
+
+    /// Fresh scan, done when this returns.
+    pub async fn scan(&self) -> Result<()> {
+        let t = Instant::now();
+        let (path, _) = self.station().await?.context("no Wi-Fi device")?;
+        let started = self
+            .call::<_, ()>(&path, STATION, "Scan", &(), SCAN)
+            .await
+            .context("Wi-Fi scan");
+        loop {
+            let (_, props) = self.station().await?.context("Wi-Fi device gone")?;
+            if !flag(&props, "Scanning") {
+                break;
+            }
+            if t.elapsed() > SCAN {
+                bail!("Wi-Fi scan still busy after {} s", SCAN.as_secs());
+            }
+            sleep(POLL).await;
+        }
+        // Refused because one was already running: that one counts, it just finished.
+        if let Err(e) = started
+            && (error_name(&e) != Some("net.connman.iwd.Busy") || t.elapsed() < POLL)
+        {
+            return Err(e);
+        }
+        debug!(
+            elapsed_ms = t.elapsed().as_millis() as u64,
+            "Wi-Fi scan done"
         );
+        Ok(())
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+
+    /// Scans, then the strongest saved network in range that isn't excluded.
+    pub async fn known_wifi(&self, exclude: &[&str], min_signal: i16) -> Result<Option<String>> {
+        self.scan().await?;
+        let (path, _) = self.station().await?.context("Wi-Fi device gone")?;
+        let ordered: Vec<(OwnedObjectPath, i16)> = self
+            .call(&path, STATION, "GetOrderedNetworks", &(), CALL)
+            .await?;
+        let pick = pick_known(&self.objects().await?, &ordered, exclude, min_signal);
+        debug!(visible = ordered.len(), min_signal, pick = ?pick, "known Wi-Fi in range");
+        Ok(pick)
+    }
+
+    /// iwd has this network saved, so it can be joined without asking for a password.
+    pub async fn is_known(&self, ssid: &str) -> Result<bool> {
+        Ok(is_known(&self.objects().await?, ssid))
+    }
+
+    /// Switches to a saved network, scanning until it shows up; done once it has a default route.
+    /// iwd leaves the current network by itself. Never `Station.Disconnect`: that turns iwd's
+    /// autoconnect off until the next explicit connect.
+    pub async fn join(&self, ssid: &str, within: Duration) -> Result<()> {
+        let t = Instant::now();
+        let left = || within.saturating_sub(t.elapsed());
+        debug!(ssid, within_secs = within.as_secs(), "joining");
+        let network = self.find_in_range(ssid, within).await?;
+        let found_ms = t.elapsed().as_millis() as u64;
+        self.call::<_, ()>(&network, NETWORK, "Connect", &(), left().max(CALL))
+            .await?;
+        let connected_ms = t.elapsed().as_millis() as u64;
+        loop {
+            let wifi = self.wifi().await;
+            if wifi.is_on(ssid) && !wifi.connecting() {
+                break;
+            }
+            let state = wifi.station().map_or("gone", |s| s.state.as_str());
+            if matches!(state, "gone" | "disconnected") {
+                bail!("dropped right after connecting (Wi-Fi {state})");
+            }
+            if left().is_zero() {
+                bail!("{state}, but no default route (DHCP)");
+            }
+            sleep(POLL).await;
+        }
+        self.recheck().await;
+        debug!(
+            ssid,
+            found_ms,
+            connected_ms,
+            routed_ms = t.elapsed().as_millis() as u64,
+            "joined"
+        );
+        Ok(())
+    }
+
+    async fn find_in_range(&self, ssid: &str, within: Duration) -> Result<OwnedObjectPath> {
+        let t = Instant::now();
+        let mut scans = 0;
+        loop {
+            if let Some(path) = find_known(&self.objects().await?, ssid) {
+                return Ok(path);
+            }
+            if t.elapsed() >= within {
+                bail!("not in range ({scans} scans)");
+            }
+            let (path, props) = self.station().await?.context("no Wi-Fi device")?;
+            // Results come in per band, so look between them instead of after the whole scan.
+            if !flag(&props, "Scanning") {
+                match self.call::<_, ()>(&path, STATION, "Scan", &(), SCAN).await {
+                    Ok(()) => scans += 1,
+                    Err(e) => debug!("Wi-Fi scan: {e:#}"),
+                }
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    /// The default routes when they lead to the internet, else None. Checks again when they
+    /// changed and now and then after that.
+    pub async fn internet(&self) -> Option<Vec<DefaultRoute>> {
+        let mut check = self.internet.lock().await;
+        let routes = default_routes().await;
+        if check.path(&routes) {
+            debug!(?routes, "default routes changed");
+        }
+        if check.due(Instant::now()) {
+            let t = Instant::now();
+            let res = probe().await;
+            debug!(
+                elapsed_ms = t.elapsed().as_millis() as u64,
+                "internet check: {}",
+                res.as_ref()
+                    .map_or_else(|e| format!("{e:#}"), |url| format!("{url} ok"))
+            );
+            match check.checked(res.is_ok(), Instant::now()) {
+                Some(true) => info!(?routes, "internet reachable"),
+                Some(false) => info!(?routes, "no internet (captive portal or dead uplink)"),
+                None => {}
+            }
+        }
+        check.online().then_some(routes)
+    }
+
+    pub async fn online(&self) -> bool {
+        self.internet().await.is_some()
+    }
+
+    /// Forget the last internet check, the network may be another one.
+    pub async fn recheck(&self) {
+        self.internet.lock().await.reset();
+    }
 }
 
-pub async fn up(id: &str, wait_secs: u64) -> Result<()> {
-    let wait = wait_secs.to_string();
-    let t = Instant::now();
-    debug!("connection up: {id}");
-    nmcli(
-        &["--wait", &wait, "connection", "up", "id", id],
-        Duration::from_secs(wait_secs + 5),
-    )
-    .await?;
-    debug!(
-        elapsed_ms = t.elapsed().as_millis() as u64,
-        "connection up: {id}: done"
-    );
+/// Plain HTTP on purpose: a captive portal answers these itself. Two hosts, so one of them being
+/// down doesn't cost a working Wi-Fi.
+const CHECKS: [(&str, u16, &str); 2] = [
+    (
+        "http://ping.archlinux.org/nm-check.txt",
+        200,
+        "NetworkManager is online",
+    ),
+    ("http://connectivitycheck.gstatic.com/generate_204", 204, ""),
+];
+
+/// The URL that answered as it should.
+pub async fn probe() -> Result<&'static str> {
+    let checks = CHECKS.map(|(url, status, body)| {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || check_url(url, status, body)).await??;
+            Ok::<_, anyhow::Error>(url)
+        })
+    });
+    Ok(futures::future::select_ok(checks).await?.0)
+}
+
+fn check_url(url: &str, status: u16, body: &str) -> Result<()> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut res = agent.get(url).call().with_context(|| url.to_string())?;
+    let got = res.status().as_u16();
+    if got != status {
+        bail!("{url}: HTTP {got} (captive portal?)");
+    }
+    let text = res
+        .body_mut()
+        .with_config()
+        .limit(4096)
+        .read_to_string()
+        .with_context(|| url.to_string())?;
+    if !text.trim().starts_with(body) {
+        bail!("{url}: unexpected answer (captive portal?)");
+    }
     Ok(())
 }
 
-/// Marks the hotspot connection hidden: NetworkManager then probes for its SSID instead of
-/// waiting until a scan lists it (after resume the scan cache is stale: seconds lost).
-pub async fn ensure_hidden(id: &str) -> Result<()> {
-    let out = nmcli(
-        &[
-            "-g",
-            "802-11-wireless.hidden",
-            "connection",
-            "show",
-            "id",
-            id,
-        ],
-        Duration::from_secs(10),
-    )
-    .await?;
-    debug!(hidden = out.trim(), "{id}: 802-11-wireless.hidden");
-    if out.trim() != "yes" {
-        nmcli(
-            &[
-                "connection",
-                "modify",
-                "id",
-                id,
-                "802-11-wireless.hidden",
-                "yes",
-            ],
-            Duration::from_secs(10),
-        )
-        .await?;
-        tracing::info!("{id}: set 802-11-wireless.hidden yes (faster connect)");
+pub async fn default_routes() -> Vec<DefaultRoute> {
+    let mut routes = Vec::new();
+    for (file, parse) in [
+        ("/proc/net/route", parse_v4 as fn(&str) -> Vec<DefaultRoute>),
+        ("/proc/net/ipv6_route", parse_v6),
+    ] {
+        match tokio::fs::read_to_string(file).await {
+            Ok(text) => routes.extend(parse(&text)),
+            Err(e) => debug!("{file}: {e}"),
+        }
     }
-    Ok(())
+    routes.sort();
+    routes
 }
 
-/// A saved NM connection with this name exists (`nmcli connection up id` needs one).
-pub async fn connection_exists(id: &str) -> Result<bool> {
-    let out = nmcli(&["-t", "-f", "NAME", "connection", "show"], NMCLI_SLOW).await?;
-    Ok(lists_connection(&out, id))
-}
-
-fn lists_connection(nmcli_names: &str, id: &str) -> bool {
-    nmcli_names
-        .lines()
-        .any(|l| split_terse(l).first().is_some_and(|n| n == id))
-}
-
-fn device_managed(state: u32) -> bool {
-    state > DEVICE_STATE_UNMANAGED
+/// Interface other than the Wi-Fi's that the kernel prefers for IPv4: the hotspot wouldn't get
+/// any traffic next to it.
+pub fn preferred_over(routes: &[DefaultRoute], wifi: &str) -> Option<String> {
+    routes
+        .iter()
+        .filter(|r| r.metric.is_some())
+        .min_by_key(|r| r.metric)
+        .filter(|r| r.iface != wifi)
+        .map(|r| r.iface.clone())
 }
 
 /// Route flags (hex): RTF_UP set, RTF_REJECT not.
@@ -456,218 +580,187 @@ fn route_up(flags: &str) -> Option<bool> {
     Some(f & 0x1 != 0 && f & 0x200 == 0)
 }
 
-/// Interfaces of default routes in `/proc/net/route` (dest and mask 0, flag RTF_UP).
-fn default_ifaces_v4(text: &str) -> Vec<String> {
+/// Default routes in `/proc/net/route` (dest and mask 0).
+fn parse_v4(text: &str) -> Vec<DefaultRoute> {
     text.lines()
         .skip(1)
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            let up = route_up(f.get(3)?)?;
-            (f.get(1)? == &"00000000" && f.get(7)? == &"00000000" && up && f[0] != "lo")
-                .then(|| f[0].to_string())
+            let default = f.get(1)? == &"00000000" && f.get(7)? == &"00000000";
+            (default && route_up(f[3])? && f[0] != "lo").then(|| DefaultRoute {
+                iface: f[0].into(),
+                gateway: f[2].into(),
+                metric: f[6].parse().ok(),
+            })
         })
         .collect()
 }
 
-/// Interfaces of default routes in `/proc/net/ipv6_route` (::/0, flag RTF_UP), not `lo`
-/// (the kernel's unreachable default lives there).
-fn default_ifaces_v6(text: &str) -> Vec<String> {
+/// Default routes in `/proc/net/ipv6_route` (::/0), not `lo` (the kernel's unreachable default
+/// lives there).
+fn parse_v6(text: &str) -> Vec<DefaultRoute> {
     text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             let iface = *f.get(9)?;
-            let up = route_up(f.get(8)?)?;
-            (f[0].bytes().all(|b| b == b'0') && f.get(1)? == &"00" && up && iface != "lo")
-                .then(|| iface.to_string())
+            let default = f[0].bytes().all(|b| b == b'0') && f[1] == "00";
+            (default && route_up(f[8])? && iface != "lo").then(|| DefaultRoute {
+                iface: iface.into(),
+                gateway: f[4].into(),
+                metric: None,
+            })
         })
         .collect()
 }
 
-/// Best effort: NM refuses while a scan runs ("Scanning not allowed"), which is fine.
-pub async fn rescan() {
-    match nmcli(&["device", "wifi", "rescan"], Duration::from_secs(10)).await {
-        Ok(_) => debug!("wifi rescan requested"),
-        Err(e) => debug!("wifi rescan: {e:#}"),
-    }
+/// A system battery means laptop (mice and headsets report theirs with scope Device), same rule
+/// as workstation's `workstation-machine`.
+pub fn is_laptop() -> bool {
+    has_battery(Path::new("/sys/class/power_supply"))
 }
 
-pub async fn down(id: &str) -> Result<()> {
-    debug!("connection down: {id}");
-    nmcli(&["connection", "down", "id", id], Duration::from_secs(15)).await?;
-    Ok(())
-}
-
-/// A saved Wi-Fi connection (not excluded) whose SSID is in range with decent signal.
-pub async fn known_wifi_in_range(
-    exclude_ids: &[&str],
-    exclude_ssids: &[String],
-) -> Result<Option<String>> {
-    let t = Instant::now();
-    let saved = saved_wifi(exclude_ids).await?;
-    let scan = scan().await?;
-    let pick = pick_known(&saved, &scan, exclude_ssids, MIN_SIGNAL);
-    debug!(
-        saved = saved.len(),
-        visible = scan.lines().count(),
-        min_signal = MIN_SIGNAL,
-        pick = ?pick,
-        elapsed_ms = t.elapsed().as_millis() as u64,
-        "known Wi-Fi scan"
-    );
-    Ok(pick)
-}
-
-/// Any saved Wi-Fi network (not excluded) in range at all, i.e. NM may still join one by itself.
-pub async fn known_wifi_visible(exclude_ids: &[&str], exclude_ssids: &[String]) -> Result<bool> {
-    let t = Instant::now();
-    let saved = saved_wifi(exclude_ids).await?;
-    let scan = scan().await?;
-    let pick = pick_known(&saved, &scan, exclude_ssids, 0);
-    debug!(
-        saved = saved.len(),
-        visible = scan.lines().count(),
-        pick = ?pick,
-        elapsed_ms = t.elapsed().as_millis() as u64,
-        "saved Wi-Fi visibility scan"
-    );
-    trace!(scan = %scan.trim(), "scan result");
-    Ok(pick.is_some())
-}
-
-const NMCLI_SLOW: Duration = Duration::from_secs(20);
-
-/// (connection id, SSID) of saved Wi-Fi connections.
-async fn saved_wifi(exclude_ids: &[&str]) -> Result<Vec<(String, String)>> {
-    let mut saved = Vec::new();
-    for line in nmcli(&["-t", "-f", "NAME,TYPE", "connection", "show"], NMCLI_SLOW)
-        .await?
-        .lines()
-    {
-        let f = split_terse(line);
-        if f.len() == 2 && f[1] == "802-11-wireless" && !exclude_ids.contains(&f[0].as_str()) {
-            let ssid = nmcli(
-                &[
-                    "-g",
-                    "802-11-wireless.ssid",
-                    "connection",
-                    "show",
-                    "id",
-                    &f[0],
-                ],
-                NMCLI_SLOW,
-            )
-            .await?;
-            saved.push((f[0].clone(), ssid.trim().to_string()));
-        }
-    }
-    Ok(saved)
-}
-
-/// Fresh scan (blocks until done), `nmcli -t` SSID:SIGNAL lines.
-async fn scan() -> Result<String> {
-    nmcli(
-        &[
-            "-t",
-            "-f",
-            "SSID,SIGNAL",
-            "device",
-            "wifi",
-            "list",
-            "--rescan",
-            "yes",
-        ],
-        NMCLI_SLOW,
-    )
-    .await
-}
-
-const MIN_SIGNAL: u32 = 40;
-
-fn pick_known(
-    saved: &[(String, String)],
-    scan: &str,
-    exclude_ssids: &[String],
-    min_signal: u32,
-) -> Option<String> {
-    let visible: Vec<(String, u32)> = scan
-        .lines()
-        .filter_map(|l| {
-            let f = split_terse(l);
-            Some((f.first()?.clone(), f.get(1)?.parse().ok()?))
+fn has_battery(dir: &Path) -> bool {
+    let read = |p: &Path, name: &str| std::fs::read_to_string(p.join(name)).unwrap_or_default();
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let p = e.path();
+            read(&p, "type").trim() == "Battery" && read(&p, "scope").trim() != "Device"
         })
-        .collect();
-    saved
-        .iter()
-        .filter(|(_, ssid)| !ssid.is_empty() && !exclude_ssids.contains(ssid))
-        .filter_map(|(id, ssid)| {
-            let best = visible
-                .iter()
-                .filter(|(s, _)| s == ssid)
-                .map(|(_, sig)| *sig)
-                .max()?;
-            (best >= min_signal).then_some((id.clone(), best))
-        })
-        .max_by_key(|(_, sig)| *sig)
-        .map(|(id, _)| id)
-}
-
-/// Split one `nmcli -t` line: fields separated by ':', literal ':' and '\' escaped with '\'.
-fn split_terse(line: &str) -> Vec<String> {
-    let mut fields = vec![String::new()];
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => fields.last_mut().unwrap().extend(chars.next()),
-            ':' => fields.push(String::new()),
-            c => fields.last_mut().unwrap().push(c),
-        }
-    }
-    fields
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn missing_nm_recognised() {
-        use zbus::fdo::Error as Fdo;
-        let err = |e: Fdo| anyhow::Error::from(zbus::Error::FDO(Box::new(e)));
-        assert!(nm_missing(&err(Fdo::ServiceUnknown("x".into()))));
-        assert!(nm_missing(
-            &err(Fdo::NameHasNoOwner("x".into())).context("snapshot")
-        ));
-        assert!(!nm_missing(&err(Fdo::AccessDenied("x".into()))));
-        assert!(!nm_missing(&anyhow::anyhow!("ServiceUnknown")));
+    fn props(list: &[(&str, Value<'static>)]) -> Props {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.try_to_owned().unwrap()))
+            .collect()
     }
 
-    #[test]
-    fn splits_escaped_fields() {
-        assert_eq!(
-            split_terse(r"my\:wifi:802-11-wireless"),
-            ["my:wifi", "802-11-wireless"]
+    fn path(p: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(p.to_string()).unwrap()
+    }
+
+    fn object_path(p: &str) -> Value<'static> {
+        Value::from(zbus::zvariant::ObjectPath::try_from(p.to_string()).unwrap())
+    }
+
+    /// (ssid, saved: Some(autoconnect))
+    fn objects(networks: &[(&'static str, Option<bool>)]) -> Objects {
+        let mut o = Objects::new();
+        o.insert(
+            path("/net/connman/iwd/4/13"),
+            HashMap::from([
+                (DEVICE.into(), props(&[("Name", "wlan4".into())])),
+                (STATION.into(), props(&[("Scanning", false.into())])),
+            ]),
         );
-        assert_eq!(split_terse(r"a\\b:"), ["a\\b", ""]);
+        for (i, (ssid, saved)) in networks.iter().enumerate() {
+            let known = format!("/net/connman/iwd/known{i}");
+            let mut n = vec![("Name", Value::from(*ssid))];
+            if let Some(auto) = saved {
+                n.push(("KnownNetwork", object_path(&known)));
+                o.insert(
+                    path(&known),
+                    HashMap::from([(
+                        KNOWN_NETWORK.into(),
+                        props(&[("Name", (*ssid).into()), ("AutoConnect", (*auto).into())]),
+                    )]),
+                );
+            }
+            o.insert(
+                path(&format!("/net/connman/iwd/4/13/n{i}")),
+                HashMap::from([(NETWORK.into(), props(&n))]),
+            );
+        }
+        o
+    }
+
+    fn wifi(state: &str, ssid: Option<&str>, routed: bool) -> Wifi {
+        Wifi::Station(Station {
+            iface: "wlan4".into(),
+            state: state.into(),
+            network: ssid.map(|s| Network {
+                path: path("/n"),
+                ssid: s.into(),
+            }),
+            routed,
+        })
     }
 
     #[test]
-    fn finds_connection_by_exact_name() {
-        let out = "Home\nPixel 9 hotspot\nmy\\:wifi\n";
-        assert!(lists_connection(out, "Pixel 9 hotspot"));
-        assert!(lists_connection(out, "my:wifi"));
-        assert!(!lists_connection(out, "Pixel 9"));
-        assert!(!lists_connection("", "Pixel 9 hotspot"));
+    fn finds_the_station() {
+        let (p, iface) = find_station(&objects(&[("Home", Some(true))])).unwrap();
+        assert_eq!(
+            (p.as_str(), iface.as_str()),
+            ("/net/connman/iwd/4/13", "wlan4")
+        );
+        assert!(find_station(&Objects::new()).is_none());
+    }
+
+    #[test]
+    fn finds_only_saved_networks() {
+        let o = objects(&[("Rutger's Pixel", Some(true)), ("Neighbour", None)]);
+        assert!(find_known(&o, "Rutger's Pixel").is_some());
+        assert!(is_known(&o, "Rutger's Pixel"));
+        assert!(find_known(&o, "Neighbour").is_none());
+        assert!(!is_known(&o, "Neighbour"));
+    }
+
+    #[test]
+    fn picks_strongest_known_not_excluded() {
+        let o = objects(&[
+            ("home", Some(true)),
+            ("eduroam", Some(true)),
+            ("WiFi in de trein", Some(true)),
+            ("other", None),
+            ("manual", Some(false)),
+        ]);
+        let ordered: Vec<_> = [-8000, -5000, -4000, -3000, -3000]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (path(&format!("/net/connman/iwd/4/13/n{i}")), *s))
+            .collect();
+        let pick = |exclude: &[&str], min| pick_known(&o, &ordered, exclude, min);
+        let train = "WiFi in de trein";
+        assert_eq!(pick(&[], DECENT_SIGNAL).as_deref(), Some(train));
+        assert_eq!(pick(&[train], DECENT_SIGNAL).as_deref(), Some("eduroam"));
+        assert_eq!(pick(&[train, "eduroam"], DECENT_SIGNAL), None);
+        assert_eq!(
+            pick(&[train, "eduroam"], ANY_SIGNAL).as_deref(),
+            Some("home")
+        );
+    }
+
+    #[test]
+    fn wifi_states() {
+        let on = wifi("connected", Some("a"), true);
+        assert!(on.is_on("a") && !on.is_on("b") && !on.connecting());
+        assert!(wifi("roaming", Some("a"), true).is_on("a"));
+        let dhcp = wifi("connected", Some("a"), false);
+        assert!(dhcp.is_on("a") && dhcp.connecting());
+        let auth = wifi("connecting", Some("a"), false);
+        assert!(!auth.is_on("a") && auth.connecting());
+        let off = wifi("disconnected", None, false);
+        assert!(off.connected().is_none() && !off.connecting() && off.problem().is_none());
+        assert!(Wifi::NoDevice.problem().is_some() && !Wifi::NoDevice.connecting());
     }
 
     #[test]
     fn parses_v4_default_routes() {
         let text = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            wlan4\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
             enp3s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
             enp3s0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n\
-            wg0\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0\n\
-            docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
-        assert_eq!(default_ifaces_v4(text), ["enp3s0"]);
-        assert!(default_ifaces_v4("Iface\tDestination\n").is_empty());
+            wg0\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0\n";
+        let routes = parse_v4(text);
+        assert_eq!(routes.len(), 2);
+        assert_eq!(preferred_over(&routes, "wlan4").as_deref(), Some("enp3s0"));
+        assert_eq!(preferred_over(&routes[..1], "wlan4"), None);
+        assert_eq!(preferred_over(&[], "wlan4"), None);
+        assert!(parse_v4("Iface\tDestination\n").is_empty());
     }
 
     #[test]
@@ -678,33 +771,144 @@ mod tests {
              fe800000000000000000000000000000 40 {zero} 00 {zero} 00000100 00000001 00000000 00000001 enp3s0\n\
              {zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00200200 lo\n"
         );
-        assert_eq!(default_ifaces_v6(&text), ["enp3s0"]);
+        let routes = parse_v6(&text);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].iface, "enp3s0");
+        assert_eq!(preferred_over(&routes, "wlan4"), None);
+    }
+
+    /// One-answer HTTP server.
+    fn answer(response: &'static str) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 1024]);
+            s.write_all(response.as_bytes()).unwrap();
+        });
+        url
     }
 
     #[test]
-    fn device_managed_from_state() {
-        assert!(!device_managed(0));
-        assert!(!device_managed(DEVICE_STATE_UNMANAGED));
-        assert!(device_managed(20));
-        assert!(device_managed(100));
+    fn internet_check_sees_through_captive_portals() {
+        let ok =
+            answer("HTTP/1.1 200 OK\r\nContent-Length: 26\r\n\r\nNetworkManager is online\r\n");
+        check_url(&ok, 200, "NetworkManager is online").unwrap();
+        let ok = answer("HTTP/1.1 204 No Content\r\n\r\n");
+        check_url(&ok, 204, "").unwrap();
+        for portal in [
+            "HTTP/1.1 302 Found\r\nLocation: http://portal/\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nlogin",
+            "HTTP/1.1 511 Login\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert!(check_url(&answer(portal), 200, "NetworkManager is online").is_err());
+            assert!(check_url(&answer(portal), 204, "").is_err());
+        }
     }
 
     #[test]
-    fn picks_strongest_known_not_ignored() {
-        let saved = vec![
-            ("Home".to_string(), "home".to_string()),
-            ("eduroam".to_string(), "eduroam".to_string()),
-            ("Train".to_string(), "WiFi in de trein".to_string()),
-        ];
-        let scan = "home:30\neduroam:70\nWiFi in de trein:90\nother:99\n";
-        assert_eq!(
-            pick_known(&saved, scan, &["WiFi in de trein".into()], MIN_SIGNAL),
-            Some("eduroam".into())
+    fn only_a_system_battery_makes_a_laptop() {
+        let dir = std::env::temp_dir().join(format!("wsc-power-{}", std::process::id()));
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            for (f, text) in files {
+                std::fs::write(dir.join(name).join(f), text).unwrap();
+            }
+        };
+        assert!(!has_battery(&dir));
+        supply("ACAD", &[("type", "Mains\n")]);
+        supply(
+            "hidpp_battery_0",
+            &[("type", "Battery\n"), ("scope", "Device\n")],
         );
-        assert_eq!(pick_known(&saved, "home:20\n", &[], MIN_SIGNAL), None);
-        // "visible at all": weak counts, ignored never does.
-        assert!(pick_known(&saved, "home:20\n", &[], 0).is_some());
-        let train = ["WiFi in de trein".to_string()];
-        assert!(pick_known(&saved, "WiFi in de trein:90\nother:99\n", &train, 0).is_none());
+        assert!(!has_battery(&dir), "wireless mouse on a desktop");
+        supply("BAT1", &[("type", "Battery\n")]);
+        assert!(has_battery(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `$RIG/<tool> <args>` of `test/iwd-rig`.
+    fn rig(tool: &str, args: &[&str]) {
+        let dir = std::env::var("RIG").expect("run it with test/iwd-rig");
+        let ok = std::process::Command::new(Path::new(&dir).join(tool))
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{tool} {args:?}");
+    }
+
+    async fn until(what: &str, secs: u64, mut done: impl AsyncFnMut() -> bool) {
+        let t = Instant::now();
+        while !done().await {
+            assert!(t.elapsed().as_secs() < secs, "{what}: not in {secs} s");
+            sleep(Duration::from_millis(100)).await;
+        }
+        println!("{what}: {} ms", t.elapsed().as_millis());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs test/iwd-rig"]
+    async fn real_iwd() {
+        let net = Net::new().await.unwrap();
+        let secs = Duration::from_secs;
+        until("iwd joins Home by itself", 30, async || {
+            let w = net.wifi().await;
+            w.is_on("Home") && !w.connecting()
+        })
+        .await;
+        until("Home has internet", 10, async || net.online().await).await;
+        assert!(net.is_known("Phone").await.unwrap());
+        assert!(!net.is_known("Nope").await.unwrap());
+
+        rig("ap", &["Home", "portal"]);
+        net.recheck().await;
+        assert!(!net.online().await, "captive portal");
+        let e = net.join("Phone", secs(4)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not in range"), "{e:#}");
+        assert!(
+            net.wifi().await.is_on("Home"),
+            "kept while there's no hotspot"
+        );
+
+        rig("ap", &["Phone", "on"]);
+        let t = Instant::now();
+        net.join("Phone", secs(15)).await.unwrap();
+        println!("portal to hotspot: {} ms", t.elapsed().as_millis());
+        assert!(net.wifi().await.is_on("Phone"));
+        until("internet over the hotspot", 10, async || net.online().await).await;
+
+        let known = net.known_wifi(&["Phone"], DECENT_SIGNAL).await.unwrap();
+        assert_eq!(known.as_deref(), Some("Home"), "seen while on the hotspot");
+        assert_eq!(
+            net.known_wifi(&["Phone", "Home"], ANY_SIGNAL)
+                .await
+                .unwrap(),
+            None
+        );
+        rig("ap", &["Home", "internet"]);
+        net.join("Home", secs(20)).await.unwrap();
+        until("back on Home", 10, async || net.online().await).await;
+
+        net.join("Phone", secs(15)).await.unwrap();
+        rig("ap", &["Phone", "off"]);
+        until(
+            "iwd still joins by itself after a lost hotspot",
+            30,
+            async || net.wifi().await.is_on("Home"),
+        )
+        .await;
+
+        rig("iwd", &["stop"]);
+        until("a stopped iwd is noticed", 5, async || {
+            matches!(net.wifi().await, Wifi::Unavailable(e) if e.contains("isn't running"))
+        })
+        .await;
+        rig("iwd", &["start"]);
+        until("found again after a restart", 30, async || {
+            net.wifi().await.is_on("Home")
+        })
+        .await;
     }
 }

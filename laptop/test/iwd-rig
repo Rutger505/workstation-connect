@@ -1,0 +1,145 @@
+#!/bin/bash
+# Runs a command next to a real iwd on simulated radios: test/iwd-rig <command...>
+# Two access points, "Home" and "Phone" (both saved in iwd; "Phone" starts switched off), each with DHCP and a web
+# server that plays the internet or a captive portal. Everything lives in two network namespaces with an own system bus:
+# the host's network and iwd aren't touched. The command gets $RIG:
+#   $RIG/ap <Home|Phone> on|off|internet|portal      $RIG/iwd start|stop
+# Needs iwd hostapd dnsmasq dhcpcd iw python, the mac80211_hwsim module (not loaded yet) and sudo.
+set -euo pipefail
+
+if [ "$(id -u)" != 0 ]; then
+  exec sudo env RIG_USER="$(id -un)" RIG_KEEP="${RIG_KEEP:-}" "PATH=$PATH" "$(realpath "$0")" "$@"
+fi
+if [ -d /sys/module/mac80211_hwsim ]; then
+  echo "mac80211_hwsim is already loaded, is another rig running?" >&2
+  exit 1
+fi
+
+export RIG
+RIG=$(mktemp -d /tmp/iwd-rig.XXXXXX)
+chmod 755 "$RIG"
+sta=rig-sta ap=rig-ap
+
+cleanup() {
+  for ns in $sta $ap; do
+    ip netns pids $ns 2>/dev/null | xargs -r kill 2>/dev/null || true
+  done
+  [ -f "$RIG/bus.pid" ] && kill "$(cat "$RIG/bus.pid")" 2>/dev/null || true
+  for _ in {1..30}; do
+    [ -z "$(ip netns pids $sta 2>/dev/null)$(ip netns pids $ap 2>/dev/null)" ] && break
+    sleep 0.1
+  done
+  ip netns del $sta 2>/dev/null || true
+  ip netns del $ap 2>/dev/null || true
+  rm -rf "/etc/netns/$sta"
+  modprobe -r mac80211_hwsim || true
+  if [ -n "${RIG_KEEP:-}" ]; then echo "logs: $RIG" >&2; else rm -rf "$RIG"; fi
+}
+trap cleanup EXIT
+
+modprobe mac80211_hwsim radios=3
+ip netns add $sta
+ip netns add $ap
+mapfile -t phys < <(for p in /sys/class/ieee80211/*; do
+  [[ $(readlink -f "$p/device") == *hwsim* ]] && basename "$p"
+done | sort -V)
+iw phy "${phys[0]}" set netns name $sta
+iw phy "${phys[1]}" set netns name $ap
+iw phy "${phys[2]}" set netns name $ap
+ip -n $sta link set lo up
+ip -n $ap link set lo up
+
+cat >"$RIG/web.py" <<'PY'
+import http.server, os, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        portal = os.path.exists(sys.argv[2])
+        gstatic = self.path == "/generate_204"
+        body = b"" if portal or gstatic else b"NetworkManager is online\n"
+        self.send_response(302 if portal else 204 if gstatic else 200)
+        if portal:
+            self.send_header("Location", "http://portal.test/login")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *_):
+        pass
+http.server.ThreadingHTTPServer((sys.argv[1], 80), Handler).serve_forever()
+PY
+
+i=0
+for ssid in Home Phone; do
+  i=$((i + 1))
+  iface=$(ip netns exec $ap sh -c 'ls /sys/class/net' | grep wlan | sort -V | sed -n ${i}p)
+  net=10.77.$i
+  ip -n $ap addr add $net.1/24 dev "$iface"
+  cat >"$RIG/$ssid.conf" <<CONF
+interface=$iface
+ctrl_interface=$RIG/hostapd-$ssid
+driver=nl80211
+ssid=$ssid
+hw_mode=g
+channel=$((i * 5))
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=password-$ssid
+CONF
+  ip netns exec $ap hostapd "$RIG/$ssid.conf" >"$RIG/hostapd-$ssid.log" 2>&1 &
+  ip netns exec $ap dnsmasq --keep-in-foreground --conf-file=/dev/null --interface="$iface" --except-interface=lo \
+    --bind-dynamic --dhcp-range=$net.10,$net.50,1h --address=/#/$net.1 --no-resolv --dhcp-leasefile="$RIG/leases-$ssid" \
+    --pid-file="$RIG/dnsmasq-$ssid.pid" >"$RIG/dnsmasq-$ssid.log" 2>&1 &
+  ip netns exec $ap python3 "$RIG/web.py" $net.1 "$RIG/portal-$ssid" >"$RIG/web-$ssid.log" 2>&1 &
+done
+
+cat >"$RIG/ap" <<AP
+#!/bin/bash
+case \$2 in
+  on) sudo hostapd_cli -p "$RIG/hostapd-\$1" enable ;;
+  off) sudo hostapd_cli -p "$RIG/hostapd-\$1" disable ;;
+  portal) sudo touch "$RIG/portal-\$1" ;;
+  internet) sudo rm -f "$RIG/portal-\$1" ;;
+esac >/dev/null
+AP
+
+cat >"$RIG/bus.conf" <<CONF
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=$RIG/bus</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/><allow own="*"/><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/>
+  </policy>
+</busconfig>
+CONF
+dbus-daemon --config-file="$RIG/bus.conf" --fork --print-pid >"$RIG/bus.pid"
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=$RIG/bus
+
+mkdir -p "$RIG/state" "$RIG/config" "/etc/netns/$sta"
+: >"/etc/netns/$sta/resolv.conf"
+# Without nss-resolve, which would ask the host's systemd-resolved
+echo 'hosts: files dns' >"/etc/netns/$sta/nsswitch.conf"
+for ssid in Home Phone; do printf '[Security]\nPassphrase=password-%s\n' $ssid >"$RIG/state/$ssid.psk"; done
+cat >"$RIG/iwd" <<IWD
+#!/bin/bash
+if [ "\$1" = stop ]; then sudo pkill -F "$RIG/iwd.pid"; exit; fi
+sudo env DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SYSTEM_BUS_ADDRESS STATE_DIRECTORY=$RIG/state CONFIGURATION_DIRECTORY=$RIG/config \
+  ip netns exec $sta sh -c 'echo \$\$ >$RIG/iwd.pid; exec /usr/lib/iwd/iwd' >>"$RIG/iwd.log" 2>&1 &
+IWD
+chmod 755 "$RIG/ap" "$RIG/iwd"
+install -m666 /dev/null "$RIG/iwd.log"
+
+for _ in {1..50}; do
+  "$RIG/ap" Phone off 2>/dev/null && break
+  sleep 0.1
+done
+"$RIG/iwd" start
+# systemd-networkd's part: DHCP on every link that comes up. The resolver of both networks is their .1.
+ip netns exec $sta dhcpcd --nobackground --noipv4ll --noarp --ipv4only --nohook hostname --config /dev/null \
+  --script /bin/true >"$RIG/dhcpcd.log" 2>&1 &
+ip netns exec $sta bash -c 'while sleep 0.2; do
+  gw=$(ip route show default | grep -oP "via \K\S+" | head -1)
+  [ "$(cat /etc/resolv.conf)" = "nameserver $gw" ] || echo "nameserver $gw" >/etc/resolv.conf
+done' &
+
+ip netns exec $sta setpriv --reuid="$RIG_USER" --regid="$RIG_USER" --init-groups env HOME="$(getent passwd "$RIG_USER" | cut -d: -f6)" "$@"

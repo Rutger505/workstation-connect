@@ -61,7 +61,7 @@ const MAX_UPDATE: Duration = Duration::from_secs(15 * 60);
 /// Wake-up granularity: monotonic sleeps stop during suspend, wall clock doesn't.
 const TICK: Duration = Duration::from_secs(60);
 
-/// Settle time after a (re)connect before checking: DNS/route and NM's own connectivity check.
+/// Settle time after a (re)connect before checking: DNS and routes.
 const AFTER_RECONNECT: Duration = Duration::from_secs(10);
 
 /// Set in the daemon status only when outdated.
