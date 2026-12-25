@@ -200,6 +200,9 @@ pub async fn waybar() -> Result<()> {
         }
         let out = format_waybar(daemon.as_ref(), &kde, kde_down);
         if out != last {
+            if out["class"] != last["class"] {
+                info!(class = %out["class"], "waybar: state shown");
+            }
             println!("{out}");
             last = out;
         }
@@ -292,12 +295,10 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
     }
     let problem = phone.and_then(|p| p["problem"].as_str());
     let ts_paused = daemon.is_some_and(|v| v["tailscale"]["phone_paused"] == true);
-    if problem.is_some() || ts_paused || kde_down {
-        text.push_str(" 󰀦");
-    }
     let kde_hung = daemon.is_some_and(|v| v["kde_health"]["state"] == "hung");
-    if kde_hung {
-        text.push_str(" 󰄢");
+    let warning = problem.is_some() || ts_paused || kde_down || kde_hung;
+    if warning {
+        text.push_str(" 󰀦");
     }
     let kde_no_providers = daemon.is_some_and(|v| v["kde_health"]["state"] == "no_providers");
 
@@ -418,6 +419,10 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
             _ => {}
         }
     }
+    // The bar colours this one: sign and colour can't disagree.
+    if warning {
+        classes.push("warning");
+    }
     if let Some(p) = problem {
         classes.push(match p {
             "not_paired" => "not-paired",
@@ -494,8 +499,8 @@ mod tests {
             "phone": {"connected": false, "state": null},
             "kde_health": {"state": "hung", "last_restart": null, "restart_error": null}});
         let w = format_waybar(Some(&v), &KdeView::Error("timed out".into()), false);
-        assert_eq!(w["text"], "󰥐 󰄢");
-        assert_eq!(w["class"], json!(["nophone", "kde-hung"]));
+        assert_eq!(w["text"], "󰥐 󰀦");
+        assert_eq!(w["class"], json!(["nophone", "warning", "kde-hung"]));
         assert!(w["tooltip"].as_str().unwrap().contains("kdeconnectd hung"));
         v["kde_health"]["state"] = json!("ok");
         v["kde_health"]["restart_error"] = json!("systemctl: boom");
@@ -523,7 +528,7 @@ mod tests {
             "tailscale": {"laptop": "100.64.0.1", "phone": "100.64.0.2", "phone_paused": true}});
         let w = format_waybar(Some(&v), &kde_phone(false), false);
         assert_eq!(w["text"], "󰄜 󰁿 55% 󰀦");
-        assert_eq!(w["class"], json!(["idle", "tailscale-paused"]));
+        assert_eq!(w["class"], json!(["idle", "warning", "tailscale-paused"]));
         assert!(
             w["tooltip"]
                 .as_str()
@@ -551,7 +556,7 @@ mod tests {
             "phone": {"connected": true, "state": {"battery": 55, "signal": 2, "shizuku": true}}});
         let w = format_waybar(Some(&v), &kde_phone(false), true);
         assert_eq!(w["text"], "󰄜 󰁿 55% 󰀦");
-        assert_eq!(w["class"], json!(["idle", "kde-disconnected"]));
+        assert_eq!(w["class"], json!(["idle", "warning", "kde-disconnected"]));
         assert!(
             w["tooltip"]
                 .as_str()
@@ -615,7 +620,7 @@ mod tests {
             "phone": {"connected": false, "state": null, "problem": "service_missing"}});
         let w = format_waybar(Some(&v), &kde_phone(true), false);
         assert_eq!(w["text"], "󰄜 󰂉 55% 󰀦");
-        assert_eq!(w["class"], json!(["idle", "service-missing"]));
+        assert_eq!(w["class"], json!(["idle", "warning", "service-missing"]));
         assert!(
             w["tooltip"]
                 .as_str()
@@ -625,7 +630,7 @@ mod tests {
         let v = json!({"mode": "idle", "paused": false,
             "phone": {"connected": false, "state": null, "problem": "not_paired"}});
         let w = format_waybar(Some(&v), &kde_phone(true), false);
-        assert_eq!(w["class"], json!(["idle", "not-paired"]));
+        assert_eq!(w["class"], json!(["idle", "warning", "not-paired"]));
         assert!(
             w["tooltip"]
                 .as_str()
