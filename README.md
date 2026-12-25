@@ -245,9 +245,15 @@ key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; li
   ~1 MB.
 - Reasons: `kde-restart` (kdeconnectd restarted or restart failed: watchdog or Bluetooth adapter back, below), `start` (daemon start, so also after an update), `link-ok` / `link-fail` (phone link
   connected / 3 connects failed in a row outside the 20 s after resume), `hotspot-ok` /
-  `hotspot-fail` (hotspot join outcome), `update` (auto-update failed), `periodic` (every 10 min
-  while online, only with new lines), `selftest`, `action-fail` (menu/CLI action failed). Triggers within 5 s become one upload.
-- Failed upload: cursor stays, reason kept, retried at the next trigger or network reconnect.
+  `hotspot-fail` (hotspot join outcome), `update` (auto-update failed), `warn` (the daemon logged a
+  WARN/ERROR line, `logs::WarnTrigger`; not the uploader's own, else a failed upload causes the next one), `periodic` (every 30 min
+  while online, only with new lines: DEBUG/TRACE and the uploader's own lines don't count), `selftest`, `action-fail` (menu/CLI action failed).
+- Limits, like Fastify's: triggers within 5 s become one upload, then min 5 min between counted attempts (failed ones too), max 12
+  successful uploads per rolling 24 h (failed attempts don't count: offline they would use up the day; times in
+  `~/.local/state/workstation-connect/upload-recent`, so a restart doesn't reset the cap);
+  still limited when the timer fires → it waits again. `periodic` has its own clock and doesn't count;
+  `selftest`, `action-fail` and `upload` requests over the socket go out right away, no limits.
+- Failed upload: cursor stays, reason kept, retried at the next trigger or network reconnect (within the limits).
 - The daemon logs KDE Connect changes (reachable, link types, loaded plugins, D-Bus errors) and its
   own KDE Connect actions, so input/notification/clipboard problems show up there too.
 - kdeconnectd itself logs almost nothing by default. `setup` writes

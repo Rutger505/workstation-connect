@@ -190,6 +190,10 @@ pub fn init(kind: Kind, config_level: Option<&str>) -> String {
     tracing_subscriber::registry()
         .with(stdio)
         .with(journal)
+        // Own level filter: unfiltered, it would enable every trace/debug callsite of every crate.
+        .with((kind == Kind::Daemon).then(|| {
+            crate::logs::WarnTrigger.with_filter(tracing_subscriber::filter::LevelFilter::WARN)
+        }))
         .init();
     for p in problems {
         warn!("logging: {p}");

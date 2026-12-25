@@ -793,10 +793,11 @@ async fn link_events(ctx: Arc<Ctx>) {
     }
 }
 
-/// Log upload every 10 min while online (skipped without new lines).
+/// Log upload every 30 min while online (skipped without new lines). Warnings and errors upload
+/// on their own (`logs::WarnTrigger`).
 async fn periodic_upload(ctx: Arc<Ctx>) {
     loop {
-        sleep(Duration::from_secs(10 * 60)).await;
+        sleep(Duration::from_secs(30 * 60)).await;
         if ctx.net.online().await {
             ctx.uploader.trigger(Reason::Periodic);
         } else {
