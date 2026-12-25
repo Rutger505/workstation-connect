@@ -67,6 +67,8 @@ impl OfflineTimer {
 
 /// While offline-triggered, re-check that iwd knows the hotspot at most this often.
 pub const HOTSPOT_RECHECK: Duration = Duration::from_secs(30);
+/// The same while online, so a missing hotspot is known before it is needed.
+pub const HOTSPOT_RECHECK_IDLE: Duration = Duration::from_secs(300);
 
 /// Has iwd the phone's hotspot saved? Without it the phone is never asked. Lives across offline
 /// spells, so changes log once.
@@ -79,8 +81,8 @@ pub struct HotspotGate {
 
 impl HotspotGate {
     /// Rate-limited; also re-checks a known one, it may have been forgotten.
-    pub fn needs_check(&self, now: Instant) -> bool {
-        self.checked_at.is_none_or(|t| now - t >= HOTSPOT_RECHECK)
+    pub fn needs_check(&self, now: Instant, every: Duration) -> bool {
+        self.checked_at.is_none_or(|t| now - t >= every)
     }
 
     /// `known` is None when the check failed. Returns the new state when it changed (log it then).
@@ -275,12 +277,12 @@ mod tests {
     fn hotspot_gate_blocks_only_an_unknown_network() {
         let t0 = Instant::now();
         let mut g = HotspotGate::default();
-        assert!(g.needs_check(t0));
+        assert!(g.needs_check(t0, HOTSPOT_RECHECK));
         assert!(!g.blocked(), "nothing known yet");
         assert_eq!(g.checked(Some(false), t0), Some(false));
         assert!(g.blocked());
-        assert!(!g.needs_check(t0 + Duration::from_secs(29)));
-        assert!(g.needs_check(t0 + HOTSPOT_RECHECK));
+        assert!(!g.needs_check(t0 + Duration::from_secs(29), HOTSPOT_RECHECK));
+        assert!(g.needs_check(t0 + HOTSPOT_RECHECK, HOTSPOT_RECHECK));
         assert_eq!(g.checked(Some(false), t0), None, "logged once");
         assert_eq!(g.checked(None, t0), None, "a failed check changes nothing");
         assert!(g.blocked());

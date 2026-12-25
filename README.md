@@ -254,6 +254,19 @@ key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; li
   plugin loading. No `kdeconnect.plugin.*` (clipboard/notification content). Applies from the next
   kdeconnectd start; Qt debug lines are journal priority 7, the upload takes all priorities.
 
+**Fault notifications**: the daemon shows a desktop notification (`notify-send`, 30 s) for every fault in its status,
+again every 15 min while it lasts:
+- iwd unusable (`wifi_error`) for 2 min, or the phone's hotspot not saved in iwd (`hotspot_saved` false, checked every
+  5 min, also while online): the auto hotspot can't work
+- `error` (hotspot failed or can't be joined, Shizuku not running, socket…), not for a phone out of reach or Wi-Fi switched off
+- phone not paired over Bluetooth, or its app not answering, for 2 min
+- phone in reach but KDE Connect not connected (`kde_connected` false) for 2 min
+- kdeconnectd hung or without link providers for 5 min (the watchdog, below, didn't fix it)
+- auto-update failed (not while offline), kdeconnect rebuild failed
+
+Paused: only the last line. Selftest: none. No notification server (before login): shown once it runs. Each one is
+logged as `fault notification`. A crashing daemon isn't covered here: workstation's `workstation-crash-watch` does that.
+
 **kdeconnectd watchdog**: kdeconnectd can hang with its name still on D-Bus (main thread stuck,
 every call times out, pairing silently fails). Every kdeconnectd call has a 30 s timeout. The daemon
 probes it every 2 min (`selfId`, 5 s timeout; sooner, ≥30 s apart, when a KDE Connect call timed
@@ -307,7 +320,7 @@ errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) a
 `update` (only when outdated: `installed`, `latest`, `state` = `available | updating | failed`) and
 `update_check` (last finished check: `at` unix seconds, `outcome` = `up_to_date | outdated | failed`,
 `latest` release version, `error`; null before the first check or with an unknown build commit),
-`wifi_error` (why iwd can't be used, null when it can; laptop only), `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
+`wifi_error` (why iwd can't be used, null when it can; laptop only), `hotspot_saved` (iwd has the phone's hotspot; laptop only, null: not checked yet; false = same bar warning as `wifi_error`), `kde_connected` (phone connected in KDE Connect; null: unknown), `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
 
 CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | bluetooth-release <MAC> | setup | unpair [--keep-bluetooth] | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
 - `unpair`: forgets the phone on the laptop, each step best-effort, summary per step (`OK`/`SKIP`/`FAIL`),

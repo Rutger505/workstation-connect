@@ -6,6 +6,7 @@ mod clip;
 mod config;
 mod ctl;
 mod daemon;
+mod faults;
 mod kde;
 mod kdebuild;
 mod logging;

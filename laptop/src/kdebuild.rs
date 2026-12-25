@@ -504,6 +504,9 @@ fn take_result() -> Option<(i32, String, String)> {
     Some((code, reason, line))
 }
 
+/// Status line while a rebuild runs; any other line is a problem.
+pub const REBUILDING: &str = "rebuilding";
+
 /// Daemon task: checks at start and every hour; NeedsRebuild/NotBuilt → automatic rebuild in
 /// [`BUILD_UNIT`]. `show`: short problem line for the status (None = nothing to show).
 pub async fn watch(show: impl Fn(Option<String>)) {
@@ -519,7 +522,7 @@ pub async fn watch(show: impl Fn(Option<String>)) {
         let mut waited = None;
         if build_running().await {
             info!("kdeconnect: automatic rebuild running ({BUILD_UNIT}), waiting for it");
-            show(Some("rebuilding".into()));
+            show(Some(REBUILDING.into()));
             waited = Some(wait_build().await);
         }
         let reason_now = || {
