@@ -1,7 +1,7 @@
 //! Push trigger for the update check: a GitHub webhook posts `<action> <tag>` to a public ntfy.sh
 //! topic on every release event; this thread streams the topic and wakes the check (`pushed`)
 //! on `published` and on every (re)connect (covers releases missed while disconnected).
-//! Blocking ureq in its own thread; the check itself stays in `watch` (one at a time, a wake
+//! Blocking ureq in its own thread; the check itself stays in `listen` (one at a time, a wake
 //! during a check is kept as one Notify permit).
 
 use anyhow::{Context, Result};
@@ -63,7 +63,7 @@ fn next_backoff(cur: Duration) -> Duration {
     cur.saturating_mul(2).min(BACKOFF_MAX)
 }
 
-/// Starts the stream thread (lives as long as the daemon).
+/// Starts the stream thread (lives as long as the listener).
 pub fn spawn(pushed: Arc<Notify>) {
     let res = std::thread::Builder::new()
         .name("update-push".into())

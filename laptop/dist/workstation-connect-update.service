@@ -1,0 +1,13 @@
+[Unit]
+Description=workstation-connect auto-update (GitHub releases)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# env resolves via the user manager PATH (environment.d), so any CARGO_HOME works
+ExecStart=/usr/bin/env workstation-connect update-listen
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

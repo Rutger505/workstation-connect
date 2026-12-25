@@ -1,5 +1,5 @@
 //! Log upload to a private S3 bucket (SeaweedFS on cdn.rutgerpronk.com, path-style, SigV4):
-//! the daemon's journal since the last successful upload (+ workstation-connect-update, kdeconnectd,
+//! the daemon's journal since the last successful upload (+ the update units, kdeconnectd,
 //! CLI actions and best effort the system's Bluetooth lines), so debugging needs no log collecting by hand.
 //! Key: write-only, from ~/.config/workstation-connect/logs.env (never in the repo); missing
 //! file = upload off.
@@ -334,7 +334,7 @@ async fn run(cmd: &mut Command) -> Result<(bool, String, String)> {
     ))
 }
 
-/// User journal of workstation-connect, the update + kdeconnect build units and kdeconnectd after
+/// User journal of workstation-connect, the update and kdeconnect build units and kdeconnectd after
 /// `cursor`. No priority filter on purpose: kdeconnectd's lifecycle lines (QT_LOGGING_RULES
 /// drop-in from `setup`) are Qt debug messages, journal priority 7.
 async fn user_journal(cursor: Option<&str>) -> Result<(String, Option<String>)> {
@@ -343,7 +343,9 @@ async fn user_journal(cursor: Option<&str>) -> Result<(String, Option<String>)> 
             "-u",
             "workstation-connect",
             "-u",
-            crate::update::UNIT,
+            crate::update::listen::UNIT,
+            "-u",
+            crate::update::listen::RUN_UNIT,
             "-u",
             crate::kdebuild::BUILD_UNIT,
             "-u",

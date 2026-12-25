@@ -103,6 +103,8 @@ enum Command {
     },
     /// Store the write-only key for log uploads (~/.config/workstation-connect/logs.env).
     LogsKey { access: String, secret: String },
+    /// Check for updates and install them (systemd user unit workstation-connect-update).
+    UpdateListen,
     /// Install the latest GitHub release, restart the daemon.
     Update {
         /// Wait for Enter at the end (menu runs it in a fresh terminal).
@@ -140,6 +142,7 @@ impl Command {
             Command::Unpair { .. } => "unpair",
             Command::Kdeconnect { .. } => "kdeconnect",
             Command::LogsKey { .. } => "logs-key",
+            Command::UpdateListen => "update-listen",
             Command::Update { .. } => "update",
         }
     }
@@ -213,6 +216,7 @@ async fn run() -> Result<()> {
             cfg.as_ref().ok().and_then(|c| c.log_level.as_deref()),
         );
         unit::sync();
+        unit::sync_listener();
         logs::migrate_key_names();
         let res = match cfg {
             Ok(cfg) => daemon::run(cfg, &filter).await,
@@ -223,6 +227,19 @@ async fn run() -> Result<()> {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    if let Command::UpdateListen = cmd {
+        let cfg = config::Config::load();
+        logging::init(
+            logging::Kind::Daemon,
+            cfg.as_ref().ok().and_then(|c| c.log_level.as_deref()),
+        );
+        // A broken config must not stop the update that may fix it.
+        let auto = cfg.map(|c| c.auto_update).unwrap_or_else(|e| {
+            error!("config: {e:#}: updating automatically");
+            true
+        });
+        return update::listen::run(auto).await;
     }
     let action = matches!(
         cmd,
@@ -249,7 +266,7 @@ async fn run() -> Result<()> {
     }
     debug!(cmd = cmd.name(), version = update::VERSION, "cli");
     match cmd {
-        Command::Daemon => unreachable!("handled above"),
+        Command::Daemon | Command::UpdateListen => unreachable!("handled above"),
         Command::Waybar => ctl::waybar().await,
         Command::Menu => actions::menu().await,
         Command::Clip => actions::run(actions::Action::Clipboard, vec![]).await,

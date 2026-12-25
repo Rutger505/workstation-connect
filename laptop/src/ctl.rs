@@ -397,13 +397,13 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
         tip.push(match state.as_str() {
             "updating" => format!(
                 "workstation-connect updating: {installed} → {latest} (journalctl --user -u {})",
-                crate::update::UNIT
+                crate::update::listen::RUN_UNIT
             ),
             "failed" => format!(
                 "workstation-connect update {installed} → {latest} failed, auto retry within {} min \
                  (journalctl --user -u {}; menu: Update workstation-connect)",
                 crate::update::FAILED_BACKOFF.as_secs() / 60,
-                crate::update::UNIT
+                crate::update::listen::RUN_UNIT
             ),
             _ => format!("workstation-connect update: {installed} → {latest} (workstation-connect update)"),
         });
