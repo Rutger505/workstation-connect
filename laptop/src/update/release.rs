@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 const MANIFEST_URL: &str =
     "https://github.com/Rutger505/workstation-connect/releases/latest/download/update.json";
 /// Manifest override (tests: a local HTTP server).
-const URL_ENV: &str = "WORKSTATION_CONNECT_UPDATE_URL";
+pub const URL_ENV: &str = "WORKSTATION_CONNECT_UPDATE_URL";
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Silence this long during a download = dead connection.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -79,15 +79,31 @@ pub fn latest_blocking() -> Result<Release> {
     Ok(release)
 }
 
-/// Commit a workstation-connect binary was built from (`--build-commit`).
-pub fn build_commit(bin: &Path) -> Result<String> {
+/// What a workstation-connect binary says it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Build {
+    /// `v<n>`
+    pub version: String,
+    /// Full sha.
+    pub commit: String,
+}
+
+pub fn build(bin: &Path) -> Result<Build> {
+    let version = ask(bin, "--version")?;
+    Ok(Build {
+        version: version.rsplit(' ').next().unwrap_or_default().to_string(),
+        commit: ask(bin, "--build-commit")?,
+    })
+}
+
+fn ask(bin: &Path, flag: &str) -> Result<String> {
     let out = std::process::Command::new(bin)
-        .arg("--build-commit")
+        .arg(flag)
         .output()
         .with_context(|| format!("run {}", bin.display()))?;
     if !out.status.success() {
         bail!(
-            "{} --build-commit: {}: {}",
+            "{} {flag}: {}: {}",
             bin.display(),
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
@@ -101,7 +117,7 @@ pub fn build_commit(bin: &Path) -> Result<String> {
 pub fn install_blocking(release: &Release, bin: &Path) -> Result<()> {
     let part = Part(bin.with_file_name(".workstation-connect.new"));
     download(release, &part.0)?;
-    let commit = build_commit(&part.0).context("the downloaded binary doesn't run here")?;
+    let commit = ask(&part.0, "--build-commit").context("the downloaded binary doesn't run here")?;
     if commit != release.commit {
         bail!(
             "downloaded build is {commit}, the release says {}",
@@ -265,7 +281,7 @@ mod tests {
         assert!(untouched());
 
         install_blocking(&fake(A), &bin).unwrap();
-        assert_eq!(build_commit(&bin).unwrap(), A);
+        assert_eq!(ask(&bin, "--build-commit").unwrap(), A);
         assert_eq!(files(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -34,10 +34,10 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - Screen: `screen.rs` `run` (adb candidates: device → mDNS → remembered → Tailscale, else Shizuku route), `screen_session.rs` (`request` via daemon, `Relay`, fake-phone e2e tests), `screenwire.rs` (wire crypto; twin app `scrcpy/ScreenWire.kt`), `adb_shim.rs` (fake adb, pure `answer`).
 - `bt_release.rs` `run`: `bluetooth-release` subcommand (ctl `bluetooth_release` → `Cmd::BluetoothRelease`), `parse_mac`; `for_phone`: the phone's `BtReleaseRequest` → BlueZ disconnect → `Cmd::BluetoothReleaseReply`.
 - `unpair.rs` `run`: `unpair` subcommand, best-effort steps (KDE Connect, Tailscale custom device, `screen.json`, Bluetooth bond) + summary.
-- `update.rs`: check, `watch`, `run` (transient unit `UNIT`); `update/release.rs` manifest `Release` + download/verify/replace; `update/push.rs` ntfy stream. `.github/workflows/release.yml` + `.github/publish`: push touching `laptop/` → test, build, GitHub release.
+- `update.rs`: shared types (`Update`, `Check`, `Failed`), `run` (`update` CLI); `update/listen.rs` `update-listen` = own user unit (checks, schedule, transient `RUN_UNIT`, re-exec; reports to the daemon via ctl `update_report`, `poke` = SIGUSR1); `update/release.rs` manifest `Release` + download/verify/replace; `update/push.rs` ntfy stream. Same setup as fastui's `src/update/`: keep them alike. `.github/workflows/release.yml` + `.github/publish`: push touching `laptop/` → test, build, GitHub release.
 - `logs.rs` `Uploader`/`Reason`/`upload` (journal → S3 bucket) + `sigv4.rs`; `selftest.rs` `run`/`Step`/`render`; `logging.rs` `init`/`Kind`; `config.rs` `Config` (`config.toml`, `deny_unknown_fields`).
-- `unit.rs` `sync`: installs/updates the shipped systemd user unit at daemon start.
-- TRANSITIONAL: `logs::migrate_key_names` (+ `OLD_*_VAR`), `update::called_by_updater`, `update::remove_build_leftovers`.
+- `unit.rs` `sync`/`sync_listener`: installs/updates the shipped systemd user units at daemon start.
+- TRANSITIONAL: `logs::migrate_key_names` (+ `OLD_*_VAR`), `update::called_by_updater`, `update::remove_build_leftovers`, `unit::wait_for_old_updater`.
 - `laptop/dist/`: unit + example config; `laptop/kdeconnect/`: pin, deps, patches, `build`, `kdeconnectd.service`.
 
 ## Data flow
@@ -48,7 +48,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - KDE Connect: `kde_watch`/`kde_watchdog`/`bt_adapter_watch` probe and restart kdeconnectd; `tailscale_watch` exchanges IPs (`Cmd::TailscaleAddr` ↔ `PhoneState.tailscale`) into `customDevices`; `wifi_guard` → `Cmd::NetChanged`.
 - Screen (Shizuku): CLI → ctl `screen_session` → `Cmd::ScreenSession` → `ScreenReply` (key) → `Relay` ↔ phone helper; scrcpy talks to `adb_shim` over `$WSC_SCREEN_SOCK`.
 - Bluetooth release: CLI → ctl `bluetooth_release` → `Cmd::BluetoothRelease` → `BtReleaseReply` (phone's Shizuku helper disconnects the device); caller connects it afterwards. Other way: `BtReleaseRequest` frame → `LinkEvent::ReleaseRequested` → `link_events` → `bt_release::for_phone`; the phone connects it afterwards.
-- Update: release published (ntfy) / reconnect / poll → `update::watch` → `systemd-run` `workstation-connect update` → daemon restart.
+- Update: release published (ntfy) / daemon poke (start, reconnect, menu) / poll → `update-listen` → `systemd-run` `workstation-connect update` → daemon restart, listener re-exec.
 
 ## Recipes
 
@@ -61,7 +61,7 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - **Menu action / CLI subcommand**: `Command` variant + `name()` + `run` arm in main.rs (actions also in the `action` logging match) → `Action` (+ `label`, `failed`, `MENU`) + `actions::run` arm → README CLI.
 - **Config key**: field + doc comment in `Config` with serde default (`deny_unknown_fields`: removed keys stay as obsolete `IgnoredAny` + `obsolete_keys`) → `dist/config.example.toml` → README.
 - **Log upload trigger**: `Reason` variant + `ALL` (length) + `as_str` → `uploader.trigger(..)`.
-- **Update path** (`update.rs`, `push.rs`, `build.rs`): keep old installs able to update to the new one; `update.json` keys and the asset name stay; tests in `update/release.rs`.
+- **Update path** (`update.rs`, `update/`, `build.rs`): keep old installs able to update to the new one; `update.json` keys and the asset name stay; tests in `update/release.rs`.
 
 ## Rules
 
@@ -114,4 +114,4 @@ bash -n kdeconnect/build               # after editing the kdeconnect build scri
 - Bluetooth `DeviceLink`s live on the BT provider's worker thread, `Device` on main: upstream removes a link via queued `destroyed` → sends in between hit freed memory (suspend segfault, #9). `device-link-teardown.patch`: link emits `aboutToBeDestroyed` (direct) from its destructor, `Device` drops it under `m_linksLock`. New link types on other threads must emit it too.
 - Phone clipboard images: upstream sets only a file:// URL (cliphist skips it): `clipboard-image-data.patch` sets image/png data; echo guard = `m_currentContent` holds the image decoded from the offered PNG (QImage compare also checks format). The PNG encode runs on the main thread: keep quality 80, Qt's default takes 14-28 s on a 24-45 MP photo. Laptop → phone: kdeconnectd's `sendClipboard` silently drops types the phone doesn't take: `clip.rs` decides.
 - Shizuku `screen` route: scrcpy opens its tunnel sockets while `adb shell` (START) is still starting: stream connections can reach the phone before START (its ≤10 s socket retry covers it). The session key never leaves the `screen` process (not logged, not to the shim).
-- Auto-update and kdeconnect rebuild run in transient `systemd-run --user` units: the update restarts the daemon unit, which would kill a child.
+- Auto-update (own unit) and kdeconnect rebuild (transient `systemd-run --user` unit) run outside the daemon: a daemon restart kills its children.

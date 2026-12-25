@@ -150,8 +150,8 @@ struct Ctx {
     /// Bumped on every resume from suspend: offline timer and cooldown start over.
     resumes: watch::Sender<u64>,
     uploader: Uploader,
-    /// To the update watch loop: check now (ctl `check`).
-    check_now: tokio::sync::mpsc::Sender<crate::update::CheckRequest>,
+    /// Bumped on every report of the update listener.
+    update_reports: watch::Sender<u64>,
     /// A KDE Connect call timed out or the graphical session came up: kdeconnectd watchdog probes
     /// early.
     kde_poke: tokio::sync::Notify,
@@ -258,7 +258,6 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
         .with_context(|| format!("phone address {:?}", cfg.phone))?;
     let phone = Phone::spawn(addr);
     let (status, _) = watch::channel(Status::new());
-    let (check_now, check_requests) = tokio::sync::mpsc::channel(16);
     let ctx = Arc::new(Ctx {
         cfg,
         net: Net::new().await?,
@@ -270,7 +269,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
         epoch: AtomicU64::new(0),
         resumes: watch::channel(0).0,
         uploader: Uploader::spawn(),
-        check_now,
+        update_reports: watch::channel(0).0,
         kde_poke: tokio::sync::Notify::new(),
         kde_lan: watch::channel(None).0,
         tailscale_poke: tokio::sync::Notify::new(),
@@ -298,30 +297,8 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
             }
         }
     });
-    let c = ctx.clone();
-    let reconnected = Arc::new(tokio::sync::Notify::new());
-    let r = reconnected.clone();
-    let pushed = Arc::new(tokio::sync::Notify::new());
-    if crate::update::COMMIT != "unknown" {
-        crate::update::push::spawn(pushed.clone());
-    }
-    let auto = ctx.cfg.auto_update;
-    let up = ctx.uploader.clone();
-    tokio::spawn(
-        async move {
-            crate::update::watch(
-                auto,
-                |u| c.set(|s| s.update = u),
-                |check| c.set(|s| s.update_check = Some(check)),
-                || up.trigger(Reason::Update),
-                &r,
-                &pushed,
-                check_requests,
-            )
-            .await
-        }
-        .instrument(info_span!("update")),
-    );
+    // The listener's own first report may have come before our socket was up.
+    tokio::spawn(poke_updates(Duration::ZERO));
     tokio::spawn(link_events(ctx.clone()));
     tokio::spawn(periodic_upload(ctx.clone()));
     tokio::spawn(kde_watch(ctx.clone()));
@@ -332,7 +309,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     );
     tokio::spawn(kde_watchdog(ctx.clone()).instrument(info_span!("kde_watchdog")));
     tokio::spawn(bt_adapter_watch(ctx.clone()).instrument(info_span!("bt_adapter")));
-    tokio::spawn(reconnect_watch(ctx.clone(), reconnected));
+    tokio::spawn(reconnect_watch(ctx.clone()));
     tokio::spawn(sleep_guard(ctx.clone()));
     tokio::spawn(wifi_guard(ctx.clone()));
     tokio::spawn(tailscale_watch(ctx.clone()).instrument(info_span!("tailscale")));
@@ -1301,9 +1278,19 @@ async fn restart_kdeconnectd_for_bt(
 /// Routes and Wi-Fi are looked at this often for the reconnect and Wi-Fi watchers.
 const NET_POLL: Duration = Duration::from_secs(2);
 
+/// Settle time after a (re)connect before an update check: DNS and routes.
+const AFTER_RECONNECT: Duration = Duration::from_secs(10);
+
+async fn poke_updates(delay: Duration) {
+    sleep(delay).await;
+    if let Err(e) = crate::update::listen::poke().await {
+        debug!("update check not requested: {e:#}");
+    }
+}
+
 /// Pokes the update check on every network (re)connect: other default routes, or internet that
 /// came back (portal login).
-async fn reconnect_watch(ctx: Arc<Ctx>, reconnected: Arc<tokio::sync::Notify>) {
+async fn reconnect_watch(ctx: Arc<Ctx>) {
     // The startup check covers the network the daemon starts on.
     let mut last = ctx.net.internet().await;
     loop {
@@ -1317,7 +1304,7 @@ async fn reconnect_watch(ctx: Arc<Ctx>, reconnected: Arc<tokio::sync::Notify>) {
                 ?routes,
                 "network (re)connected: update check, pending uploads, tailscale"
             );
-            reconnected.notify_one();
+            tokio::spawn(poke_updates(AFTER_RECONNECT));
             ctx.uploader.retry();
             ctx.tailscale_poke.notify_one();
         }
@@ -1899,9 +1886,9 @@ async fn client(ctx: Arc<Ctx>, stream: UnixStream) -> Result<()> {
     Ok(())
 }
 
-/// ctl `check`: has the update watch loop check GitHub now and waits for the result (the menu
-/// shows it). Returns at once when that can't happen: auto-update running, loop gone (build
-/// commit unknown) or many requests queued.
+/// ctl `check`: has the update listener check GitHub now and waits for the result (the menu
+/// shows it). Returns at once when that can't happen: auto-update running or listener
+/// not running.
 async fn check_now(ctx: &Ctx) {
     // copy first: never hold a borrow() guard across an await
     let updating = ctx
@@ -1914,19 +1901,33 @@ async fn check_now(ctx: &Ctx) {
         debug!("check: auto-update running, answering with the current status");
         return;
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    if let Err(e) = ctx.check_now.try_send(tx) {
-        debug!(
-            "check: update watch loop not taking requests ({e}), answering with the current status"
-        );
+    let mut reports = ctx.update_reports.subscribe();
+    if let Err(e) = crate::update::listen::poke().await {
+        warn!("check: {e:#}");
+        let failed = crate::update::Check::new(&Err(e), std::time::SystemTime::now());
+        ctx.set(|s| s.update_check = Some(failed));
         return;
     }
     let t = Instant::now();
-    // git ls-remote (30 s) + compare API (15 s) have their own timeouts; this only bounds a stuck loop.
-    match tokio::time::timeout(Duration::from_secs(60), rx).await {
-        Ok(Ok(())) => debug!(elapsed_ms = t.elapsed().as_millis() as u64, "check: done"),
-        Ok(Err(_)) => warn!("check: update watch loop dropped the request"),
+    // The listener's requests have their own timeouts; this only bounds a stuck one.
+    match tokio::time::timeout(Duration::from_secs(60), reports.changed()).await {
+        Ok(_) => debug!(elapsed_ms = t.elapsed().as_millis() as u64, "check: done"),
         Err(_) => warn!("check: no result after 60 s, answering with the current status"),
+    }
+}
+
+/// ctl `update_report`: what the update listener found, into the status.
+fn update_report(ctx: &Ctx, check: crate::update::Check, update: Option<crate::update::Update>) {
+    use crate::update::UpdateState::Failed;
+    let failed = |u: &Option<crate::update::Update>| u.as_ref().is_some_and(|u| u.state == Failed);
+    let newly_failed = failed(&update) && !failed(&ctx.status.borrow().update);
+    ctx.set(|s| {
+        s.update = update;
+        s.update_check = Some(check);
+    });
+    ctx.update_reports.send_modify(|n| *n += 1);
+    if newly_failed {
+        ctx.uploader.trigger(Reason::Update);
     }
 }
 
@@ -1945,6 +1946,11 @@ enum CtlReq {
     /// Open a screen session on the phone (Shizuku route of `screen`); answers with the key, so
     /// never log the answer.
     ScreenSession,
+    /// From the update listener after every check and state change.
+    UpdateReport {
+        check: crate::update::Check,
+        update: Option<crate::update::Update>,
+    },
     /// Ask the phone to disconnect a Bluetooth device (`AA:BB:CC:DD:EE:FF`) before the laptop
     /// connects it.
     BluetoothRelease {
@@ -1959,6 +1965,7 @@ impl CtlReq {
             CtlReq::SelftestHotspot => "selftest_hotspot",
             CtlReq::Upload { .. } => "upload",
             CtlReq::ScreenSession => "screen_session",
+            CtlReq::UpdateReport { .. } => "update_report",
             CtlReq::BluetoothRelease { .. } => "bluetooth_release",
         }
     }
@@ -1986,6 +1993,10 @@ async fn handle(ctx: &Arc<Ctx>, req: CtlReq) -> serde_json::Value {
                 json!({"error": format!("{e:#}")})
             }
         },
+        CtlReq::UpdateReport { check, update } => {
+            update_report(ctx, check, update);
+            json!({})
+        }
         CtlReq::BluetoothRelease { mac } => match bluetooth_release(ctx, &mac).await {
             Ok(v) => v,
             Err(e) => {

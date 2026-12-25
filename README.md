@@ -201,18 +201,20 @@ CSS classes: `idle`, `nophone`, `offline`, `activating` (also during a selftest)
 (extra flag classes below, e.g. `tailscale-paused`: see How it works). Every warning sign `󰀦` in the text comes with
 class `warning`: colour the bar by that one. Each class change is logged to the journal
 (`journalctl --user -t workstation-connect-cli`) and uploaded with the logs.
-Outdated install (a newer GitHub release than the installed `v<n>`): daemon checks right at start (failed checks
-retried after 5 s, doubling up to 5 min, until one succeeds: boot without DNS yet), then on every published release
-(GitHub webhook → ntfy.sh topic, streamed by the daemon; also on each stream (re)connect), every network reconnect,
-when the menu opens, and every 30 min as fallback, by reading the latest release's `update.json` (no API quota). Text gets `󰚰`, tooltip shows `installed → latest`, class
-becomes `["<class>", "outdated"]`.
-- `auto_update = true` (default): installs at once, no click: `workstation-connect update` in the transient
-  user unit `workstation-connect-update` (`systemd-run --user`, outside the daemon's cgroup, since the update
-  restarts the daemon). Class adds `updating` meanwhile. Failed (daemon still alive afterwards):
-  class adds `update-failed`, that commit is retried after 30 min (a newer commit at once; state in
-  `~/.local/state/workstation-connect/update.failed`), menu gets **Update workstation-connect**. Log:
-  `journalctl --user -u workstation-connect-update`.
-- `auto_update = false`: only the marker; menu gets **Update workstation-connect**.
+Outdated install (a newer GitHub release than the installed `v<n>`): text gets `󰚰`, tooltip shows `installed → latest`,
+class becomes `["<class>", "outdated"]`. Checking and updating is its own systemd user unit, `workstation-connect-update`
+(`workstation-connect update-listen`, same setup as fastui's `fastui-update`); the daemon shows what it reports over the
+socket. It checks at start (failed checks retried after 5 s, doubling up to 5 min, until one succeeds: boot without DNS
+yet), on every published release (GitHub webhook → ntfy.sh topic; also on each stream (re)connect), when the daemon asks
+with SIGUSR1 (daemon start, network reconnect, menu opens) and every 30 min as fallback, by reading the latest release's
+`update.json` (no API quota).
+- `auto_update = true` (default): installs at once, no click: `workstation-connect update` in the transient user unit
+  `workstation-connect-update-run` (`systemd-run --user --wait`), then the listener re-execs the new binary. Class adds
+  `updating` meanwhile. Failed: class adds `update-failed`, that commit is retried after 30 min (a newer commit at once;
+  state in `~/.local/state/workstation-connect/update.failed`), menu gets **Update workstation-connect**. Logs:
+  `journalctl --user -u workstation-connect-update` (listener), `-u workstation-connect-update-run` (update).
+- `auto_update = false`: only the marker; menu gets **Update workstation-connect**. The listener reads the config at its
+  start: `systemctl --user restart workstation-connect-update` after a change.
 After an update the running `workstation-connect waybar` re-execs the new binary (same pid + stdout) once the
 daemon restart ends its watch: new bar output without restarting the bar.
 kdeconnectd hung (watchdog, below): text gets `󰀦`, class adds `kde-hung`, tooltip + menu info line
@@ -234,7 +236,7 @@ key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; li
 `WORKSTATION_CONNECT_LOGS_ACCESS_KEY=…`, `WORKSTATION_CONNECT_LOGS_SECRET_KEY=…`; the old
 `WSCONNECT_LOGS_*` names are rewritten at daemon start), used from the next upload on, no restart. No file: upload off (one info line).
 - Object: `laptop/<hostname>/<YYYY-MM-DD>/<HHMMSS>-<reason>.log` (UTC), text/plain. Header (host,
-  version, kernel, reason, time), then the user journal of `workstation-connect`, `workstation-connect-update`,
+  version, kernel, reason, time), then the user journal of `workstation-connect`, `workstation-connect-update`, `workstation-connect-update-run`,
   `workstation-connect-kdeconnect-build` and
   `app-org.kde.kdeconnect.daemon@*` since the last successful upload (cursor in
   `~/.local/state/workstation-connect/upload.cursor`; first time: last hour), the CLI action lines
@@ -307,7 +309,7 @@ timings (exit code 1 on any FAIL):
 
 Daemon socket `$XDG_RUNTIME_DIR/workstation-connect.sock`, one request line, one JSON answer line:
 `status | pause | resume | toggle`, `check` (update check now, answers with the status once it's
-done; at once while an auto-update runs), `watch` (status line on every change), or JSON
+done; at once while an auto-update runs or without a running update listener), `watch` (status line on every change), or JSON
 `{"cmd": "selftest_link"}`, `{"cmd": "selftest_hotspot"}` (→ `{"steps": [{name, res, ms, detail}]}`),
 `{"cmd": "upload", "reason": "<reason>", "report": "…"}` (→ `{"key": …}`, null when upload off),
 `{"cmd": "screen_session"}` (phone opens a screen session, protocol cmd 7; → `{"session": "<8 hex>",
@@ -316,6 +318,7 @@ the key is secret: never log it; errors when the link is down, the app predates 
 `{"cmd": "bluetooth_release", "mac": "AA:BB:CC:DD:EE:FF"}` (phone disconnects that device, protocol
 cmd 8; → `{"status": "released" | "not_connected"}`; errors for a malformed MAC, link down, app
 older than v9, Shizuku off, or the phone's failure reason; waits ≤ 6 s for the phone);
+`{"cmd": "update_report", "check": {…}, "update": {…}|null}` (from the update listener: fills the status fields below; → `{}`);
 errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) and `commit` (its full build commit),
 `update` (only when outdated: `installed`, `latest`, `state` = `available | updating | failed`) and
 `update_check` (last finished check: `at` unix seconds, `outcome` = `up_to_date | outdated | failed`,
@@ -385,8 +388,9 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   history (shallow clone): `unknown`, and an unknown commit means no update check. Selftest and
   log uploads add the short commit: `v3 (abc1234)`. Updaters before v1 need the commit in
   `--version` (TRANSITIONAL: printed when the parent is `workstation-connect update`).
-- `daemon` start keeps the user unit equal to the shipped `dist/workstation-connect.service` (`laptop/src/unit.rs`):
-  written when missing or outdated, enabled only when it was missing.
+- `daemon` start keeps the user units equal to the shipped `dist/workstation-connect.service` and
+  `dist/workstation-connect-update.service` (`laptop/src/unit.rs`): written when missing or outdated, enabled only when
+  missing, the update listener also (re)started.
 
 ## Build
 

@@ -56,7 +56,7 @@ fn faults(s: &Status) -> Vec<Fault> {
                 u.installed,
                 u.latest,
                 crate::update::FAILED_BACKOFF.as_secs() / 60,
-                crate::update::UNIT
+                crate::update::listen::RUN_UNIT
             ),
         );
     }
