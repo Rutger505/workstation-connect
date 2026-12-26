@@ -3,7 +3,7 @@
 //! API: kdeconnect-kde core/daemon.h, core/device.h, plugins/*/…plugin.h (Q_SCRIPTABLE / Q_PROPERTY).
 
 use anyhow::{Context, Result, bail};
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use serde::Serialize;
 use std::time::Duration;
 use tracing::{debug, info, trace, warn};
@@ -204,7 +204,9 @@ impl Kde {
                 Err(NoSession.into())
             }
             Err(e) => {
-                debug!("kde connect: {SESSION_TARGET} state unknown: {e:#}, calling kdeconnectd anyway");
+                debug!(
+                    "kde connect: {SESSION_TARGET} state unknown: {e:#}, calling kdeconnectd anyway"
+                );
                 Ok(())
             }
         }
@@ -669,6 +671,42 @@ pub async fn daemon_exe(kde: &Kde) -> Result<Option<std::path::PathBuf>> {
         .with_context(|| format!("/proc/{pid}/exe"))?;
     debug!(pid, exe = %exe.display(), "kde connect: bus name owner");
     Ok(Some(exe))
+}
+
+/// One change comes as several signals.
+const CHANGE_SETTLE: Duration = Duration::from_millis(300);
+const RECONNECT: Duration = Duration::from_secs(5);
+
+/// A connection with its [`Kde::phone_changes`]. Drop it after an error: the bus or kdeconnectd
+/// may have restarted.
+pub struct Watched {
+    pub kde: Kde,
+    changes: Box<dyn Stream<Item = ()> + Send + Unpin>,
+}
+
+impl Watched {
+    /// Connects unless `slot` has one. Subscribed before anything is read, so no change is missed.
+    pub async fn get(slot: &mut Option<Self>) -> Result<&mut Self> {
+        if slot.is_none() {
+            let kde = Kde::connect().await?;
+            let changes = Box::new(kde.phone_changes().await?);
+            *slot = Some(Self { kde, changes });
+        }
+        Ok(slot.as_mut().expect("set above"))
+    }
+
+    /// Returns after a change, or after `at_most`: a change kdeconnectd sent no signal for.
+    pub async fn changed(&mut self, at_most: Duration) {
+        match tokio::time::timeout(at_most, self.changes.next()).await {
+            Ok(Some(())) => {
+                tokio::time::sleep(CHANGE_SETTLE).await;
+                while let Some(Some(())) = self.changes.next().now_or_never() {}
+            }
+            // Stream ended: the bus is gone, the next read fails and reconnects.
+            Ok(None) => tokio::time::sleep(RECONNECT).await,
+            Err(_) => trace!("kde connect: no change signal, refreshing"),
+        }
+    }
 }
 
 /// Signals after which [`Kde::phone`] or [`Kde::find_phone`] can answer differently. The rest
