@@ -2,7 +2,7 @@
 //! switches back to known Wi-Fi, turns everything off on sleep or pause.
 
 use crate::config::Config;
-use crate::kde::DeviceInfo;
+use crate::kde::{DeviceInfo, Watched};
 use crate::logic::{self, HotspotGate, OfflineTimer};
 use crate::logs::{Reason, Uploader};
 use crate::net::{self, Net, Wifi};
@@ -55,6 +55,8 @@ pub struct Status {
     pub phone: Link,
     pub offline_secs: Option<u64>,
     pub error: Option<String>,
+    /// What's wrong right now (`faults.rs`): bar and menu show exactly this.
+    pub faults: Vec<crate::faults::Fault>,
     /// iwd can't be used, so the hotspot can't be joined (laptop only).
     pub wifi_error: Option<String>,
     /// iwd has the phone's hotspot saved (laptop only; None: not checked yet).
@@ -82,6 +84,7 @@ impl Status {
             phone: Link::default(),
             offline_secs: None,
             error: None,
+            faults: Vec::new(),
             wifi_error: None,
             hotspot_saved: None,
             update: None,
@@ -314,7 +317,12 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     tokio::spawn(wifi_guard(ctx.clone()));
     tokio::spawn(tailscale_watch(ctx.clone()).instrument(info_span!("tailscale")));
     tokio::spawn(serve_socket(ctx.clone()));
-    tokio::spawn(crate::faults::watch(ctx.status.subscribe()).instrument(info_span!("faults")));
+    let c = ctx.clone();
+    tokio::spawn(
+        async move { crate::faults::watch(c.status.subscribe(), |l| c.set(|s| s.faults = l)).await }
+            .instrument(info_span!("faults")),
+    );
+    tokio::spawn(crate::faults::remind(ctx.status.subscribe()).instrument(info_span!("faults")));
 
     loop {
         idle(&ctx, &mut idle_mem).await;
@@ -806,11 +814,11 @@ async fn periodic_upload(ctx: Arc<Ctx>) {
     }
 }
 
-async fn kde_info(kde: &mut Option<crate::kde::Kde>, want: Option<&str>) -> Result<DeviceInfo> {
-    if kde.is_none() {
-        *kde = Some(crate::kde::Kde::connect().await?);
-    }
-    let k = kde.as_ref().expect("set above");
+/// The phone's KDE Connect device is read on its D-Bus signals, and at least this often.
+const KDE_POLL: Duration = Duration::from_secs(15);
+
+async fn kde_info(kde: &mut Option<Watched>, want: Option<&str>) -> Result<DeviceInfo> {
+    let k = &Watched::get(kde).await?.kde;
     let id = k.find_phone(want).await?;
     k.device_info(&id).await
 }
@@ -866,7 +874,10 @@ async fn kde_watch(ctx: Arc<Ctx>) {
                 ctx.kde_lan.send_replace(None);
             }
         }
-        sleep(Duration::from_secs(15)).await;
+        match &mut kde {
+            Some(k) => k.changed(KDE_POLL).await,
+            None => sleep(KDE_POLL).await,
+        }
     }
 }
 

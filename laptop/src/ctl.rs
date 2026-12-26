@@ -2,15 +2,13 @@
 
 use crate::config::Config;
 use crate::daemon::{Mode, socket_path};
-use crate::kde::{Kde, Phone};
+use crate::kde::{Kde, Phone, Watched};
 use anyhow::{Context, Result};
-use futures::{FutureExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
-use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
 pub async fn request(cmd: &str) -> Result<String> {
@@ -72,34 +70,6 @@ fn reexec_if_updated(failed: &mut bool) {
 const KDE_RETRY: Duration = Duration::from_secs(5);
 /// Fallback for a change kdeconnectd sent no signal for.
 const KDE_REFRESH: Duration = Duration::from_secs(120);
-/// One change comes as several signals.
-const KDE_SETTLE: Duration = Duration::from_millis(300);
-/// KDE Connect links up later than Bluetooth and drops briefly on a network change.
-const KDE_GRACE: Duration = Duration::from_secs(30);
-
-type KdeSession = (Kde, Box<dyn Stream<Item = ()> + Send + Unpin>);
-
-async fn kde_session(session: &mut Option<KdeSession>) -> Result<&mut KdeSession> {
-    if session.is_none() {
-        let kde = Kde::connect().await?;
-        let changes = Box::new(kde.phone_changes().await?);
-        *session = Some((kde, changes));
-    }
-    Ok(session.as_mut().expect("set above"))
-}
-
-async fn wait_for_change(changes: &mut (impl Stream<Item = ()> + Unpin)) {
-    match tokio::time::timeout(KDE_REFRESH, changes.next()).await {
-        Ok(Some(())) => {
-            tokio::time::sleep(KDE_SETTLE).await;
-            while let Some(Some(())) = changes.next().now_or_never() {}
-        }
-        // Stream ended: the bus is gone, the next read fails and reconnects
-        Ok(None) => tokio::time::sleep(KDE_RETRY).await,
-        Err(_) => trace!("waybar: kde connect: fallback refresh"),
-    }
-}
-
 /// Streams waybar JSON (return-type json) forever: daemon status (Bluetooth link/hotspot) merged with
 /// KDE Connect (read again on its D-Bus signals). Survives daemon and kdeconnectd restarts.
 pub async fn waybar() -> Result<()> {
@@ -154,9 +124,8 @@ pub async fn waybar() -> Result<()> {
         };
         let mut session = None;
         loop {
-            // Watched before reading, so a change during the read isn't missed
-            let view = match kde_session(&mut session).await {
-                Ok((kde, _)) => kde_view(kde, want.as_deref()).await,
+            let view = match Watched::get(&mut session).await {
+                Ok(w) => kde_view(&w.kde, want.as_deref()).await,
                 Err(e) => KdeView::Error(e.to_string()),
             };
             if matches!(view, KdeView::Error(_)) {
@@ -174,31 +143,17 @@ pub async fn waybar() -> Result<()> {
                 }
             });
             match &mut session {
-                Some((_, changes)) => wait_for_change(changes).await,
+                Some(w) => w.changed(KDE_REFRESH).await,
                 None => tokio::time::sleep(KDE_RETRY).await,
             }
         }
     });
 
     let mut last = Value::Null;
-    let mut missing_since: Option<Instant> = None;
-    let mut kde_down = false;
     loop {
         let daemon = daemon_rx.borrow_and_update().clone();
         let kde = kde_rx.borrow_and_update().clone();
-        if kde_missing(daemon.as_ref(), &kde) {
-            let since = *missing_since.get_or_insert_with(Instant::now);
-            if !kde_down && since.elapsed() >= KDE_GRACE {
-                kde_down = true;
-                info!("waybar: phone on Bluetooth but KDE Connect not connected");
-            }
-        } else {
-            missing_since = None;
-            if std::mem::take(&mut kde_down) {
-                info!("waybar: KDE Connect warning cleared");
-            }
-        }
-        let out = format_waybar(daemon.as_ref(), &kde, kde_down);
+        let out = format_waybar(daemon.as_ref(), &kde);
         if out != last {
             if out["class"] != last["class"] {
                 info!(class = %out["class"], "waybar: state shown");
@@ -209,8 +164,6 @@ pub async fn waybar() -> Result<()> {
         tokio::select! {
             r = daemon_rx.changed() => r?,
             r = kde_rx.changed() => r?,
-            _ = tokio::time::sleep_until(missing_since.unwrap_or_else(Instant::now) + KDE_GRACE),
-                if missing_since.is_some() && !kde_down => {}
         }
     }
 }
@@ -233,22 +186,7 @@ fn battery_icon(percent: i64, charging: bool) -> &'static str {
     icons[(percent / 10).clamp(0, 9) as usize]
 }
 
-/// Phone in Bluetooth reach but without KDE Connect, while that should be up.
-fn kde_missing(daemon: Option<&Value>, kde: &KdeView) -> bool {
-    let expected = !matches!(
-        daemon.and_then(mode_of),
-        None | Some(Mode::Paused | Mode::Activating | Mode::Selftest)
-    );
-    let connected = match kde {
-        KdeView::Unknown => return false,
-        KdeView::Error(_) => false,
-        KdeView::Phone(p) => p.reachable,
-    };
-    expected && !connected && daemon.is_some_and(|v| v["phone"]["connected"] == true)
-}
-
-/// `kde_down`: [`kde_missing`] for longer than [`KDE_GRACE`].
-pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> Value {
+pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView) -> Value {
     let mode = daemon.and_then(mode_of);
     let phone = daemon.map(|v| &v["phone"]);
     let bt = phone
@@ -293,20 +231,10 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
     if update.is_some() {
         text.push_str(" 󰚰");
     }
-    let problem = phone.and_then(|p| p["problem"].as_str());
-    let ts_paused = daemon.is_some_and(|v| v["tailscale"]["phone_paused"] == true);
-    let kde_hung = daemon.is_some_and(|v| v["kde_health"]["state"] == "hung");
-    let wifi_error = daemon.and_then(|v| {
-        let unsaved = v["hotspot_saved"] == false;
-        v["wifi_error"]
-            .as_str()
-            .or(unsaved.then_some("the phone's hotspot isn't saved, connect to it once by hand"))
-    });
-    let warning = problem.is_some() || ts_paused || kde_down || kde_hung || wifi_error.is_some();
-    if warning {
+    let faults = crate::faults::of(daemon);
+    if !faults.is_empty() {
         text.push_str(" 󰀦");
     }
-    let kde_no_providers = daemon.is_some_and(|v| v["kde_health"]["state"] == "no_providers");
 
     let mut tip = Vec::new();
     match mode {
@@ -325,20 +253,8 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
             "bluetooth: phone not in reach".into()
         });
     }
-    match problem {
-        Some("not_paired") => {
-            tip.push("phone not paired over Bluetooth: pair it in the Bluetooth menu".into())
-        }
-        Some("service_missing") => tip.push(
-            "phone in reach but its workstation-connect service doesn't answer: \
-             app running? Bluetooth permission?"
-                .into(),
-        ),
-        Some(p) => tip.push(format!("bluetooth: {p}")),
-        None => {}
-    }
-    if let Some(e) = wifi_error {
-        tip.push(format!("auto hotspot can't work: {e}"));
+    for f in faults.iter().filter(|f| f.key != crate::faults::UPDATE) {
+        tip.push(format!("{}: {}", f.title, f.body));
     }
     if bt && state.is_some_and(|s| s["shizuku"] == false) {
         tip.push("Shizuku not running on phone".into());
@@ -358,39 +274,21 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
         KdeView::Error(e) => tip.push(format!("KDE Connect: {e}")),
         KdeView::Unknown => {}
     }
-    if kde_down {
-        tip.push(
-            "phone on Bluetooth but KDE Connect not connected: no notifications, clipboard or files"
-                .into(),
-        );
-    }
-    if ts_paused {
-        tip.push(crate::tailscale::PAUSED_MSG.into());
-    }
-    if kde_hung {
-        tip.push(format!(
-            "kdeconnectd hung (not answering D-Bus): the daemon restarts it, \
-             at most once per 10 min (systemctl --user restart {})",
-            crate::kde::UNIT
-        ));
-    }
-    if kde_no_providers {
-        tip.push(
-            "KDE Connect off: no link provider enabled while not paused; the daemon \
-             re-enables lan + bluetooth (journalctl --user -u workstation-connect)"
-                .into(),
-        );
-    }
-    if let Some(e) = daemon.and_then(|v| v["kde_health"]["restart_error"].as_str()) {
+    // Not everything here is a fault (rebuilding, phone away); what a fault says isn't repeated.
+    let unsaid = |s: &&str| !faults.iter().any(|f| f.body.contains(*s));
+    if let Some(e) = daemon
+        .and_then(|v| v["kde_health"]["restart_error"].as_str())
+        .filter(unsaid)
+    {
         tip.push(format!("kdeconnectd restart failed: {e}"));
     }
-    if let Some(b) = daemon.and_then(|v| v["kde_build"].as_str()) {
+    if let Some(b) = daemon.and_then(|v| v["kde_build"].as_str()).filter(unsaid) {
         tip.push(format!("kdeconnect build: {b}"));
     }
     if let Some(s) = daemon.and_then(|v| v["offline_secs"].as_u64()) {
         tip.push(format!("offline for {s}s"));
     }
-    if let Some(e) = daemon.and_then(|v| v["error"].as_str()) {
+    if let Some(e) = daemon.and_then(|v| v["error"].as_str()).filter(unsaid) {
         tip.push(format!("error: {e}"));
     }
     if let Some((installed, latest, state)) = &update {
@@ -429,30 +327,10 @@ pub fn format_waybar(daemon: Option<&Value>, kde: &KdeView, kde_down: bool) -> V
         }
     }
     // The bar colours this one: sign and colour can't disagree.
-    if warning {
+    if !faults.is_empty() {
         classes.push("warning");
     }
-    if let Some(p) = problem {
-        classes.push(match p {
-            "not_paired" => "not-paired",
-            _ => "service-missing",
-        });
-    }
-    if wifi_error.is_some() {
-        classes.push("wifi-error");
-    }
-    if ts_paused {
-        classes.push("tailscale-paused");
-    }
-    if kde_down {
-        classes.push("kde-disconnected");
-    }
-    if kde_hung {
-        classes.push("kde-hung");
-    }
-    if kde_no_providers {
-        classes.push("kde-no-providers");
-    }
+    classes.extend(faults.iter().filter_map(|f| f.class.as_deref()));
     let class = match classes[..] {
         [c] => json!(c),
         _ => json!(classes),
@@ -469,7 +347,7 @@ mod tests {
         let v = json!({"mode": "hotspot", "paused": false, "offline_secs": null, "error": null,
             "phone": {"connected": true, "state": {"shizuku": true, "hotspot": true,
             "wanted": true, "error": false, "battery": 81, "signal": 3}}});
-        let w = format_waybar(Some(&v), &KdeView::Unknown, false);
+        let w = format_waybar(Some(&v), &KdeView::Unknown);
         assert_eq!(w["text"], "󰀂 󰂂 81%");
         assert_eq!(w["class"], "tethered");
     }
@@ -478,14 +356,14 @@ mod tests {
     fn flags_outdated() {
         let mut v = json!({"mode": "idle", "paused": false, "phone": {"connected": false, "state": null},
             "update": {"installed": "abc1234", "latest": "def5678"}});
-        let w = format_waybar(Some(&v), &kde_phone(true), false);
+        let w = format_waybar(Some(&v), &kde_phone(true));
         assert_eq!(w["text"], "󰄜 󰂉 55% 󰚰");
         assert_eq!(w["class"], json!(["idle", "outdated"]));
         assert!(w["tooltip"].as_str().unwrap().contains(
             "workstation-connect update: abc1234 → def5678 (workstation-connect update)"
         ));
         v["update"]["state"] = json!("updating");
-        let w = format_waybar(Some(&v), &kde_phone(true), false);
+        let w = format_waybar(Some(&v), &kde_phone(true));
         assert_eq!(w["text"], "󰄜 󰂉 55% 󰚰");
         assert_eq!(w["class"], json!(["idle", "outdated", "updating"]));
         assert!(
@@ -495,138 +373,49 @@ mod tests {
                 .contains("workstation-connect updating: abc1234 → def5678")
         );
         v["update"]["state"] = json!("failed");
-        let w = format_waybar(Some(&v), &kde_phone(true), false);
+        let w = format_waybar(Some(&v), &kde_phone(true));
         assert_eq!(w["class"], json!(["idle", "outdated", "update-failed"]));
         assert!(w["tooltip"].as_str().unwrap().contains("def5678 failed"));
         v["update"] = Value::Null;
-        let w = format_waybar(Some(&v), &kde_phone(true), false);
+        let w = format_waybar(Some(&v), &kde_phone(true));
         assert_eq!(w["text"], "󰄜 󰂉 55%");
         assert_eq!(w["class"], "idle");
         assert!(!w["tooltip"].as_str().unwrap().contains("update"));
     }
 
-    #[test]
-    fn flags_wifi_error() {
-        let mut v = json!({"mode": "idle", "phone": {"connected": true}, "wifi_error": null});
-        let ok = format_waybar(Some(&v), &KdeView::Unknown, false);
-        assert_eq!(ok["class"], "idle");
-        v["hotspot_saved"] = json!(false);
-        let w = format_waybar(Some(&v), &KdeView::Unknown, false);
-        assert!(w["tooltip"].as_str().unwrap().contains("isn't saved"));
-        v["wifi_error"] = json!("iwd isn't running");
-        let w = format_waybar(Some(&v), &KdeView::Unknown, false);
-        assert_eq!(w["class"], json!(["idle", "warning", "wifi-error"]));
-        assert!(w["text"].as_str().unwrap().contains("󰀦"));
-        assert!(w["tooltip"].as_str().unwrap().contains("iwd isn't running"));
+    fn fault(key: &str, class: Option<&str>, body: &str) -> Value {
+        json!({"key": key, "class": class, "title": "Title", "body": body})
     }
 
     #[test]
-    fn flags_kde_hung() {
-        let mut v = json!({"mode": "idle", "paused": false,
-            "phone": {"connected": false, "state": null},
-            "kde_health": {"state": "hung", "last_restart": null, "restart_error": null}});
-        let w = format_waybar(Some(&v), &KdeView::Error("timed out".into()), false);
-        assert_eq!(w["text"], "󰥐 󰀦");
-        assert_eq!(w["class"], json!(["nophone", "warning", "kde-hung"]));
-        assert!(w["tooltip"].as_str().unwrap().contains("kdeconnectd hung"));
-        v["kde_health"]["state"] = json!("ok");
-        v["kde_health"]["restart_error"] = json!("systemctl: boom");
-        let w = format_waybar(Some(&v), &kde_phone(true), false);
-        assert_eq!(w["class"], "idle");
-        assert_eq!(w["text"], "󰄜 󰂉 55%");
-        assert!(
-            w["tooltip"]
-                .as_str()
-                .unwrap()
-                .contains("kdeconnectd restart failed: systemctl: boom")
-        );
-        // Daemons before the watchdog have no kde_health.
-        v.as_object_mut().unwrap().remove("kde_health");
-        assert_eq!(
-            format_waybar(Some(&v), &kde_phone(true), false)["class"],
-            "idle"
-        );
+    fn every_fault_warns() {
+        let mut v = json!({"mode": "idle", "phone": {"connected": true}, "faults": []});
+        assert_eq!(format_waybar(Some(&v), &KdeView::Unknown)["class"], "idle");
+        v["error"] = json!("phone gave no hotspot");
+        v["faults"] = json!([
+            fault("error", None, "phone gave no hotspot"),
+            fault("kde-hung", Some("kde-hung"), "restarting it"),
+        ]);
+        let w = format_waybar(Some(&v), &KdeView::Unknown);
+        assert_eq!(w["class"], json!(["idle", "warning", "kde-hung"]));
+        assert_eq!(w["text"], "󰄜 󰀦");
+        let tip = w["tooltip"].as_str().unwrap();
+        assert!(tip.contains("Title: restarting it"), "{tip}");
+        assert_eq!(tip.matches("phone gave no hotspot").count(), 1, "{tip}");
+        // Daemon from before the list, until it's restarted.
+        v.as_object_mut().unwrap().remove("faults");
+        assert_eq!(format_waybar(Some(&v), &KdeView::Unknown)["class"], "idle");
     }
 
     #[test]
-    fn flags_tailscale_paused() {
-        let mut v = json!({"mode": "idle", "paused": false,
-            "phone": {"connected": true, "state": {"battery": 55, "signal": 2, "shizuku": true}},
-            "tailscale": {"laptop": "100.64.0.1", "phone": "100.64.0.2", "phone_paused": true}});
-        let w = format_waybar(Some(&v), &kde_phone(false), false);
-        assert_eq!(w["text"], "󰄜 󰁿 55% 󰀦");
-        assert_eq!(w["class"], json!(["idle", "warning", "tailscale-paused"]));
-        assert!(
-            w["tooltip"]
-                .as_str()
-                .unwrap()
-                .contains(crate::tailscale::PAUSED_MSG)
-        );
-        v["tailscale"]["phone_paused"] = json!(false);
-        let w = format_waybar(Some(&v), &kde_phone(false), false);
-        assert_eq!(w["class"], "idle");
-        assert!(!w["tooltip"].as_str().unwrap().contains("Tailscale"));
-        // Daemons before v7 have no phone_paused.
-        v["tailscale"]
-            .as_object_mut()
-            .unwrap()
-            .remove("phone_paused");
-        assert_eq!(
-            format_waybar(Some(&v), &kde_phone(false), false)["class"],
-            "idle"
-        );
-    }
-
-    #[test]
-    fn flags_kde_disconnected() {
-        let v = json!({"mode": "idle", "paused": false,
-            "phone": {"connected": true, "state": {"battery": 55, "signal": 2, "shizuku": true}}});
-        let w = format_waybar(Some(&v), &kde_phone(false), true);
-        assert_eq!(w["text"], "󰄜 󰁿 55% 󰀦");
-        assert_eq!(w["class"], json!(["idle", "warning", "kde-disconnected"]));
-        assert!(
-            w["tooltip"]
-                .as_str()
-                .unwrap()
-                .contains("KDE Connect not connected")
-        );
-    }
-
-    #[test]
-    fn kde_missing_only_when_expected() {
-        let status = |mode: &str, bt: bool| json!({"mode": mode, "phone": {"connected": bt}});
-        let idle = status("idle", true);
-        assert!(kde_missing(Some(&idle), &kde_phone(false)));
-        assert!(kde_missing(Some(&idle), &KdeView::Error("hung".into())));
-        assert!(kde_missing(
-            Some(&status("hotspot", true)),
-            &kde_phone(false)
-        ));
-        assert!(!kde_missing(Some(&idle), &kde_phone(true)));
-        assert!(!kde_missing(Some(&idle), &KdeView::Unknown));
-        assert!(!kde_missing(
-            Some(&status("idle", false)),
-            &kde_phone(false)
-        ));
-        for mode in ["paused", "activating", "selftest"] {
-            assert!(!kde_missing(Some(&status(mode, true)), &kde_phone(false)));
-        }
-        assert!(!kde_missing(None, &kde_phone(false)));
-    }
-
-    #[test]
-    fn flags_kde_no_providers() {
-        let v = json!({"mode": "idle", "paused": false,
-            "phone": {"connected": false, "state": null},
-            "kde_health": {"state": "no_providers", "last_restart": null, "restart_error": null}});
-        let w = format_waybar(Some(&v), &kde_phone(false), false);
-        assert_eq!(w["class"], json!(["nophone", "kde-no-providers"]));
-        assert!(
-            w["tooltip"]
-                .as_str()
-                .unwrap()
-                .contains("no link provider enabled while not paused")
-        );
+    fn what_is_no_fault_stays_in_the_tooltip() {
+        let v = json!({"mode": "offline", "phone": {"connected": false}, "faults": [],
+            "error": "phone not in reach", "kde_build": "rebuilding"});
+        let w = format_waybar(Some(&v), &KdeView::Unknown);
+        assert_eq!(w["class"], "offline");
+        let tip = w["tooltip"].as_str().unwrap();
+        assert!(tip.contains("error: phone not in reach"), "{tip}");
+        assert!(tip.contains("kdeconnect build: rebuilding"), "{tip}");
     }
 
     fn kde_phone(reachable: bool) -> KdeView {
@@ -642,35 +431,10 @@ mod tests {
     }
 
     #[test]
-    fn flags_service_missing() {
-        let v = json!({"mode": "idle", "paused": false,
-            "phone": {"connected": false, "state": null, "problem": "service_missing"}});
-        let w = format_waybar(Some(&v), &kde_phone(true), false);
-        assert_eq!(w["text"], "󰄜 󰂉 55% 󰀦");
-        assert_eq!(w["class"], json!(["idle", "warning", "service-missing"]));
-        assert!(
-            w["tooltip"]
-                .as_str()
-                .unwrap()
-                .contains("service doesn't answer")
-        );
-        let v = json!({"mode": "idle", "paused": false,
-            "phone": {"connected": false, "state": null, "problem": "not_paired"}});
-        let w = format_waybar(Some(&v), &kde_phone(true), false);
-        assert_eq!(w["class"], json!(["idle", "warning", "not-paired"]));
-        assert!(
-            w["tooltip"]
-                .as_str()
-                .unwrap()
-                .contains("pair it in the Bluetooth menu")
-        );
-    }
-
-    #[test]
     fn falls_back_to_kde_connect() {
         let v =
             json!({"mode": "idle", "paused": false, "phone": {"connected": false, "state": null}});
-        let w = format_waybar(Some(&v), &kde_phone(true), false);
+        let w = format_waybar(Some(&v), &kde_phone(true));
         assert_eq!(w["text"], "󰄜 󰂉 55%");
         assert_eq!(w["class"], "idle");
         assert!(
@@ -695,10 +459,10 @@ mod tests {
 
     #[test]
     fn daemon_down_still_shows_kde() {
-        let w = format_waybar(None, &kde_phone(true), false);
+        let w = format_waybar(None, &kde_phone(true));
         assert_eq!(w["class"], "down");
         assert_eq!(w["text"], "󰄜 󰂉 55%");
-        assert_eq!(format_waybar(None, &kde_phone(false), false)["text"], "󰄜");
+        assert_eq!(format_waybar(None, &kde_phone(false))["text"], "󰄜");
     }
 
     #[test]
@@ -706,11 +470,11 @@ mod tests {
         let v =
             json!({"mode": "idle", "paused": false, "phone": {"connected": false, "state": null}});
         assert_eq!(
-            format_waybar(Some(&v), &KdeView::Unknown, false)["class"],
+            format_waybar(Some(&v), &KdeView::Unknown)["class"],
             "nophone"
         );
         assert_eq!(
-            format_waybar(Some(&v), &kde_phone(false), false)["class"],
+            format_waybar(Some(&v), &kde_phone(false))["class"],
             "nophone"
         );
     }

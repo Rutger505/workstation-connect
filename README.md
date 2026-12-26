@@ -22,7 +22,7 @@ Phone ↔ laptop link for a Pixel 9 and an Arch/Hyprland laptop.
    Never asks: without a system battery (a desktop is wired; logged at start), without a Wi-Fi device in
    iwd, while `hotspot_connection` isn't saved in iwd (warned once, re-checked every 30 s while offline),
    or while a cable without internet goes before Wi-Fi (lower route metric: the hotspot would get no traffic).
-   iwd not running, hanging or refusing access: status `wifi_error`, waybar `󰀦` + class `wifi-error`, also while online.
+   iwd not running, hanging or refusing access: status `wifi_error`, a fault (Faults, below), also while online.
 2. Daemon sends "on" over Bluetooth; the phone starts its Wi-Fi hotspot. The daemon waits (≤10 s) for the
    phone's hotspot flag, then scans until iwd sees `hotspot_connection` and connects (retries, ~45 s
    total); a Wi-Fi without internet stays connected until that moment. A Wi-Fi with internet that came
@@ -49,8 +49,7 @@ Connect (`kdeconnect_device`, else the first paired phone; checked every 15 s wh
 `unpair` sticks): left alone, the phone's own custom device entry is enough to pair over Tailscale. Status `tailscale`:
 `laptop`, `phone`, `phone_paused`. Phone's Tailscale app paused (v7 flag 32, Extreme Battery Saver; only
 known while the Bluetooth link is up): `phone_paused` true, the kept phone address (still in the custom
-devices) is dead; waybar text gets `󰀦`, class adds `tailscale-paused`, tooltip + menu info line say
-"KDE Connect over Tailscale is down: Tailscale is paused on the phone …", selftest e. fails with it.
+devices) is dead: fault `tailscale-paused` (Faults, below), selftest e. fails with it.
 
 Protocol v10 (both sides: `Proto.kt` in the app, `proto.rs`): classic Bluetooth (BR/EDR) RFCOMM,
 service UUID `6f2b0010-3c1d-4e8a-9f41-7a5d2c9e0b10`, SDP name "Workstation Connect", channel via SDP
@@ -217,13 +216,7 @@ with SIGUSR1 (daemon start, network reconnect, menu opens) and every 30 min as f
   start: `systemctl --user restart workstation-connect-update` after a change.
 After an update the running `workstation-connect waybar` re-execs the new binary (same pid + stdout) once the
 daemon restart ends its watch: new bar output without restarting the bar.
-kdeconnectd hung (watchdog, below): text gets `󰀦`, class adds `kde-hung`, tooltip + menu info line
-say so.
-Phone on Bluetooth but KDE Connect not connected for 30 s (not while paused, activating or in a selftest):
-text gets `󰀦`, class adds `kde-disconnected`, tooltip says so.
-Phone not paired over classic Bluetooth (or bond lost): text gets `󰀦`, class `not-paired`; pair it
-in the Bluetooth menu. Phone paged fine but its RFCOMM service didn't answer 3 tries in a row (app
-not running / no Bluetooth permission): `󰀦`, class `service-missing`.
+Something wrong (Faults, below): text gets `󰀦`, class `warning` plus the fault's own, tooltip says what.
 Connect sequence in the journal (`phone link: …`): connecting → SDP: RFCOMM channel N in X ms
 (pages the phone; skipped with a cached channel) → RFCOMM connected in X ms → `phone connected:
 first state X ms after RFCOMM connect`. Status says connected only after the
@@ -251,7 +244,7 @@ key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; li
 - Limits, like Fastify's: triggers within 5 s become one upload, then min 5 min between counted attempts (failed ones too), max 12
   successful uploads per rolling 24 h (failed attempts don't count: offline they would use up the day; times in
   `~/.local/state/workstation-connect/upload-recent`, so a restart doesn't reset the cap);
-  still limited when the timer fires → it waits again. `periodic` has its own clock and doesn't count;
+  still limited when the timer fires → it waits again. `periodic` has its own clock, doesn't count and never waits for these limits: it sends every line so far, so a waiting upload is done with it too;
   `selftest`, `action-fail` and `upload` requests over the socket go out right away, no limits.
 - Failed upload: cursor stays, reason kept, retried at the next trigger or network reconnect (within the limits).
 - The daemon logs KDE Connect changes (reachable, link types, loaded plugins, D-Bus errors) and its
@@ -262,18 +255,26 @@ key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; li
   plugin loading. No `kdeconnect.plugin.*` (clipboard/notification content). Applies from the next
   kdeconnectd start; Qt debug lines are journal priority 7, the upload takes all priorities.
 
-**Fault notifications**: the daemon shows a desktop notification (`notify-send`, 30 s) for every fault in its status,
-again every 15 min while it lasts:
-- iwd unusable (`wifi_error`) for 2 min, or the phone's hotspot not saved in iwd (`hotspot_saved` false, checked every
-  5 min, also while online): the auto hotspot can't work
-- `error` (hotspot failed or can't be joined, Shizuku not running, socket…), not for a phone out of reach or Wi-Fi switched off
-- phone not paired over Bluetooth, or its app not answering, for 2 min
-- phone in reach but KDE Connect not connected (`kde_connected` false) for 2 min
-- kdeconnectd hung or without link providers for 5 min (the watchdog, below, didn't fix it)
-- auto-update failed (not while offline), kdeconnect rebuild failed
+**Faults**: one list, decided in `laptop/src/faults.rs`. The daemon puts it in the status (`faults`), bar and menu show
+exactly that; a fault that lasts also gives a desktop notification (`notify-send`, 30 s), again every 15 min.
 
-Paused: only the last line. Selftest: none. No notification server (before login): shown once it runs. Each one is
-logged as `fault notification`. A crashing daemon isn't covered here: workstation's `workstation-crash-watch` does that.
+| Fault | Bar class | In the bar after | Notification after |
+|---|---|---|---|
+| iwd unusable (`wifi_error`) | `wifi-error` | at once | 2 min |
+| phone's hotspot not saved in iwd (`hotspot_saved` false, checked every 5 min, also while online) | `wifi-error` | at once | at once |
+| `error` (hotspot failed or can't be joined, Shizuku not running, socket…), not for a phone out of reach or Wi-Fi switched off | | at once | at once |
+| phone not paired over classic Bluetooth, or bond lost: pair it in the Bluetooth menu | `not-paired` | at once | 2 min |
+| phone paged fine, but its RFCOMM service didn't answer 3 tries in a row (app not running, no Bluetooth permission) | `service-missing` | at once | 2 min |
+| phone on Bluetooth but KDE Connect not connected (`kde_connected` false), not while activating | `kde-disconnected` | 30 s | 2 min |
+| Tailscale paused on the phone | `tailscale-paused` | at once | 2 min, only while KDE Connect isn't connected (then instead of the one above) |
+| kdeconnectd hung (watchdog, below) | `kde-hung` | at once | 5 min |
+| kdeconnectd without link providers | `kde-no-providers` | 30 s | 5 min |
+| auto-update failed (not while offline) | (`update-failed`) | at once | at once |
+| kdeconnect rebuild needed or failed | | at once | at once |
+
+Paused: only the last two. Selftest: none. No notification server (before login): shown once it runs. Changes are
+logged as `faults changed`, notifications as `fault notification`. A crashing daemon isn't covered here: workstation's
+`workstation-crash-watch` does that.
 
 **kdeconnectd watchdog**: kdeconnectd can hang with its name still on D-Bus (main thread stuck,
 every call times out, pairing silently fails). Every kdeconnectd call has a 30 s timeout. The daemon
@@ -282,8 +283,7 @@ out), also while paused. Not on the bus = fine (D-Bus activation starts it, or t
 logs its threads' kernel wait channels, `systemctl --user restart app-org.kde.kdeconnect.daemon@workstationconnect.service`,
 log upload; at most one restart per 10 min (skip logged once). Running outside that unit: no
 restart, error in the status. Answers and not paused: also checks some link provider besides
-`loopback` is on; none (e.g. turned off by hand) → warns, state `no_providers` (waybar class
-`kde-no-providers`, tooltip), re-enables them like `resume`. Status `kde_health`: `state` =
+`loopback` is on; none (e.g. turned off by hand) → warns, state `no_providers`, re-enables them like `resume`. Status `kde_health`: `state` =
 `unknown | ok | not_running | hung | no_providers`, `last_restart` (unix s), `restart_error`.
 
 **Bluetooth adapter back**: kdeconnectd's Bluetooth backend looks for an adapter only at start
@@ -329,7 +329,7 @@ errors `{"error": "…"}`. Status has `version` (the running daemon's, `v<n>`) a
 `update` (only when outdated: `installed`, `latest`, `state` = `available | updating | failed`) and
 `update_check` (last finished check: `at` unix seconds, `outcome` = `up_to_date | outdated | failed`,
 `latest` release version, `error`; null before the first check or with an unknown build commit),
-`wifi_error` (why iwd can't be used, null when it can; laptop only), `hotspot_saved` (iwd has the phone's hotspot; laptop only, null: not checked yet; false = same bar warning as `wifi_error`), `kde_connected` (phone connected in KDE Connect; null: unknown), `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
+`wifi_error` (why iwd can't be used, null when it can; laptop only), `hotspot_saved` (iwd has the phone's hotspot; laptop only, null: not checked yet; false = a fault, like `wifi_error`), `faults` (list of `key`, `class` (string or null), `title`, `body`: see Faults), `kde_connected` (phone connected in KDE Connect; null: unknown), `kde_health` (kdeconnectd watchdog, see above), `tailscale` (`laptop`, `phone`: Tailscale IPv4s or null; `phone_paused`; see How it works).
 
 CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send [files] | browse | screen | bluetooth-release <MAC> | setup | unpair [--keep-bluetooth] | update | logs-key | selftest | kdeconnect build | kdeconnect check`.
 - `unpair`: forgets the phone on the laptop, each step best-effort, summary per step (`OK`/`SKIP`/`FAIL`),
@@ -356,7 +356,7 @@ CLI: `workstation-connect status | pause | resume | toggle | menu | clip | send 
   First line: installed version + update state from a fresh check (socket `check`, waits at most
   3 s, usually under 1 s), e.g.
   `workstation-connect v12 · up to date` / `· newer version on GitHub (v13)` / `· update check failed`
-  / `· daemon not running, update state unknown`. Picking it does nothing.
+  / `· daemon not running, update state unknown`. Current faults follow it by title. Picking it does nothing.
 - `screen`: scrcpy over wireless debugging (on anyway for Shizuku; Android keeps it on only while
   the phone is on Wi-Fi, not while it runs the hotspot). Finding the phone, first that works: ready
   adb device (stale/offline network entries dropped) → mDNS (same network) → last working ip:port

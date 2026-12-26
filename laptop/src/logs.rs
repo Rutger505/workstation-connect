@@ -337,23 +337,11 @@ impl Wait {
     }
 }
 
-/// Periodic uploads have their own clock (and need new lines): not limited, not counted.
-fn counted(reasons: &[Reason]) -> bool {
-    reasons.iter().any(|r| *r != Reason::Periodic)
-}
-
-/// When the pending upload may run. `recent`: epoch s of earlier successful counted uploads;
-/// `last_attempt`: the last counted attempt, failed or not.
-pub fn upload_delay(
-    recent: &[u64],
-    last_attempt: Option<u64>,
-    reasons: &[Reason],
-    now: u64,
-) -> (Duration, Wait) {
+/// When the pending upload may run (periodic ones are never pending: not limited, not counted).
+/// `recent`: epoch s of earlier successful counted uploads; `last_attempt`: the last counted
+/// attempt, failed or not.
+pub fn upload_delay(recent: &[u64], last_attempt: Option<u64>, now: u64) -> (Duration, Wait) {
     let mut delay = (DEBOUNCE, Wait::Debounce);
-    if !counted(reasons) {
-        return delay;
-    }
     let mut recent: Vec<u64> = recent
         .iter()
         .copied()
@@ -806,12 +794,8 @@ impl Uploader {
     }
 }
 
-/// Merges a reason into the pending list: periodic only when alone, no duplicates.
+/// Merges a reason into the pending list, no duplicates.
 pub fn merge(pending: &mut Vec<Reason>, r: Reason) {
-    if r == Reason::Periodic && !pending.is_empty() {
-        return;
-    }
-    pending.retain(|p| *p != Reason::Periodic);
     if !pending.contains(&r) {
         pending.push(r);
     }
@@ -853,6 +837,13 @@ fn names(reasons: &[Reason]) -> String {
         .join(", ")
 }
 
+/// What a periodic upload carries: itself and everything still waiting.
+fn periodic_reasons(pending: &[Reason]) -> Vec<Reason> {
+    std::iter::once(Reason::Periodic)
+        .chain(pending.iter().copied())
+        .collect()
+}
+
 struct Worker {
     /// Reasons whose upload hasn't succeeded yet.
     pending: Vec<Reason>,
@@ -869,8 +860,7 @@ impl Worker {
             debug!("log upload: {cause}: joins the scheduled upload");
             return;
         }
-        let (delay, wait) =
-            upload_delay(&read_recent(), self.last_attempt, &self.pending, now_secs());
+        let (delay, wait) = upload_delay(&read_recent(), self.last_attempt, now_secs());
         debug!(
             reasons = %names(&self.pending),
             "log upload: {cause}: upload in {} s ({})",
@@ -889,26 +879,42 @@ impl Worker {
         }
         let recent = read_recent();
         let now = now_secs();
-        if upload_delay(&recent, self.last_attempt, &self.pending, now).1 != Wait::Debounce {
+        if upload_delay(&recent, self.last_attempt, now).1 != Wait::Debounce {
             return self.schedule("still limited");
         }
         let reasons = self.pending.clone();
-        if counted(&reasons) {
-            self.last_attempt = Some(now);
-        }
+        self.last_attempt = Some(now);
         let r = attempt(&reasons, None, &mut self.off_logged).await;
-        if counted(&reasons) && matches!(r, Ok(Some(_))) {
+        if matches!(r, Ok(Some(_))) {
             write_recent(&record_upload(&recent, now));
         }
         match r {
-            Ok(_) => self.pending.retain(|p| !reasons.contains(p)),
-            Err(e) => {
-                warn!(
-                    "log upload ({}): {e:#}; retrying at the next trigger or when the network is back",
-                    names(&reasons)
-                );
-                self.pending.retain(|r| *r != Reason::Periodic);
+            Ok(_) => self.pending.clear(),
+            Err(e) => warn!(
+                "log upload ({}): {e:#}; retrying at the next trigger or when the network is back",
+                names(&reasons)
+            ),
+        }
+    }
+
+    /// Own clock: an upload waiting for the limits (up to 24 h) must not hold this one back. It
+    /// sends every line so far, so it covers the waiting reasons too.
+    async fn periodic(&mut self) {
+        let reasons = periodic_reasons(&self.pending);
+        let result = attempt(&reasons, None, &mut self.off_logged).await;
+        self.periodic_done(&reasons, result);
+    }
+
+    fn periodic_done(&mut self, reasons: &[Reason], result: Result<Option<String>>) {
+        match result {
+            Ok(_) => {
+                if !self.pending.is_empty() {
+                    debug!(waiting = %names(&self.pending), "log upload: periodic covered the waiting upload");
+                }
+                self.pending.clear();
+                self.due = None;
             }
+            Err(e) => warn!("log upload ({}): {e:#}", names(reasons)),
         }
     }
 
@@ -957,6 +963,7 @@ async fn serve(mut rx: mpsc::Receiver<Job>) {
             Job::Retry => w.schedule("retry"),
             // Already waiting for this reason (a burst of warnings): nothing changes, no line per trigger.
             Job::Trigger(r) if w.due.is_some() && w.pending.contains(&r) => {}
+            Job::Trigger(Reason::Periodic) => w.periodic().await,
             Job::Trigger(r) => {
                 merge(&mut w.pending, r);
                 w.schedule(r.as_str());
@@ -1075,35 +1082,28 @@ mod tests {
     #[test]
     fn delays() {
         const T: u64 = 1_795_466_724;
-        let w = |recent: &[u64], reasons: &[Reason]| upload_delay(recent, None, reasons, T);
-        assert_eq!(w(&[], &[Reason::Warn]), (DEBOUNCE, Wait::Debounce));
+        let w = |recent: &[u64]| upload_delay(recent, None, T);
+        assert_eq!(w(&[]), (DEBOUNCE, Wait::Debounce));
         assert_eq!(
-            w(&[T - 60], &[Reason::Warn]),
+            w(&[T - 60]),
             (Duration::from_secs(4 * 60), Wait::MinInterval)
         );
-        assert_eq!(
-            w(&[T - 60], &[Reason::Periodic]),
-            (DEBOUNCE, Wait::Debounce)
-        );
-        assert_eq!(w(&[T - 10 * 60], &[Reason::LinkOk]).0, DEBOUNCE);
+        assert_eq!(w(&[T - 10 * 60]).0, DEBOUNCE);
         // Full day: until the oldest one is 24 h old.
         let full: Vec<u64> = (0..DAILY_CAP as u64)
             .map(|i| T - DAY_SECS + 3600 * (i + 1))
             .collect();
-        assert_eq!(
-            w(&full, &[Reason::Start]),
-            (Duration::from_secs(3600), Wait::DailyCap)
-        );
+        assert_eq!(w(&full), (Duration::from_secs(3600), Wait::DailyCap));
         let old: Vec<u64> = (0..DAILY_CAP as u64).map(|i| T - DAY_SECS - i).collect();
-        assert_eq!(w(&old, &[Reason::Warn]).0, DEBOUNCE);
+        assert_eq!(w(&old).0, DEBOUNCE);
         assert_eq!(record_upload(&old, T), vec![T]);
         // A failed attempt holds the next one back, but doesn't use up the day.
         assert_eq!(
-            upload_delay(&[], Some(T - 60), &[Reason::Warn], T),
+            upload_delay(&[], Some(T - 60), T),
             (Duration::from_secs(4 * 60), Wait::MinInterval)
         );
         assert_eq!(
-            upload_delay(&[T - 240], Some(T - 3600), &[Reason::Warn], T).0,
+            upload_delay(&[T - 240], Some(T - 3600), T).0,
             Duration::from_secs(60)
         );
     }
@@ -1131,13 +1131,28 @@ mod tests {
     #[test]
     fn merges_reasons() {
         let mut p = vec![];
-        merge(&mut p, Reason::Periodic);
-        assert_eq!(p, [Reason::Periodic]);
         merge(&mut p, Reason::LinkOk);
         merge(&mut p, Reason::LinkOk);
-        merge(&mut p, Reason::Periodic);
         assert_eq!(p, [Reason::LinkOk]);
         merge(&mut p, Reason::HotspotFail);
         assert_eq!(p, [Reason::LinkOk, Reason::HotspotFail]);
+    }
+
+    #[test]
+    fn periodic_takes_the_waiting_upload_along() {
+        assert_eq!(periodic_reasons(&[]), [Reason::Periodic]);
+        let due = Some(tokio::time::Instant::now() + Duration::from_secs(DAY_SECS));
+        let mut w = Worker {
+            pending: vec![Reason::Warn],
+            due,
+            off_logged: false,
+            last_attempt: None,
+        };
+        let reasons = periodic_reasons(&w.pending);
+        assert_eq!(reasons, [Reason::Periodic, Reason::Warn]);
+        w.periodic_done(&reasons, Err(anyhow::anyhow!("offline")));
+        assert_eq!((&w.pending[..], w.due), (&[Reason::Warn][..], due));
+        w.periodic_done(&reasons, Ok(Some("key".into())));
+        assert!(w.pending.is_empty() && w.due.is_none());
     }
 }
