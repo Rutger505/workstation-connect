@@ -204,7 +204,7 @@ Outdated install (a newer GitHub release than the installed `v<n>`): text gets `
 class becomes `["<class>", "outdated"]`. Checking and updating is its own systemd user unit, `workstation-connect-update`
 (`workstation-connect update-listen`, same setup as fastui's `fastui-update`); the daemon shows what it reports over the
 socket. It checks at start (failed checks retried after 5 s, doubling up to 5 min, until one succeeds: boot without DNS
-yet), on every published release (GitHub webhook → ntfy.sh topic; also on each stream (re)connect), when the daemon asks
+yet), on every published release (GitHub webhook → ntfy.rutgerpronk.com topic; also on each stream (re)connect), when the daemon asks
 with SIGUSR1 (daemon start, network reconnect, menu opens) and every 30 min as fallback, by reading the latest release's
 `update.json` (no API quota).
 - `auto_update = true` (default): installs at once, no click: `workstation-connect update` in the transient user unit
