@@ -1,4 +1,4 @@
-//! Push trigger for the update check: a GitHub webhook posts `<action> <tag>` to a public ntfy.sh
+//! Push trigger for the update check: a GitHub webhook posts `<action> <tag>` to our own ntfy
 //! topic on every release event; this thread streams the topic and wakes the check (`pushed`)
 //! on `published` and on every (re)connect (covers releases missed while disconnected).
 //! Blocking ureq in its own thread; the check itself stays in `listen` (one at a time, a wake
@@ -77,7 +77,7 @@ pub fn spawn(pushed: Arc<Notify>) {
 }
 
 fn run(pushed: &Notify) -> ! {
-    let url = format!("https://ntfy.sh/{TOPIC}/json");
+    let url = format!("https://ntfy.rutgerpronk.com/{TOPIC}/json");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(READ_TIMEOUT))
