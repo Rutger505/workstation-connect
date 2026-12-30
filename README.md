@@ -422,7 +422,10 @@ from the link (trackpad p90 ~0.5 s late). The patch skips discovery while any BT
 (Shift/AltGr for phone typing), `clipboard-image-data.patch` (phone clipboard images land as image/png data
 instead of a /tmp file URL, so cliphist keeps them; temp files deleted), `device-link-teardown.patch` (crash on
 suspend, issue #9: a BT link freed on its worker thread stayed in the device's link list until a queued signal,
-so a send in between used freed memory; now dropped under a lock from the link's destructor). `build` compiles the pinned
+so a send in between used freed memory; now dropped under a lock from the link's destructor),
+`payload-connection-failed.patch` (backport of upstream 78fd50bd: a notification waits for its icon, and a failed icon
+download never ended, so neither that popup nor later ones with the same icon came up; now shown without icon;
+drop it once the pinned release has it). `build` compiles the pinned
 kdeconnect-kde release (`pin`) + patches into `~/.local/share/workstation-connect/kdeconnect` (no pacman
 package, so Arch upgrades can't replace it; issue #3), writes the user unit
 `app-org.kde.kdeconnect.daemon@workstationconnect.service` + D-Bus activation file, removes Arch's
