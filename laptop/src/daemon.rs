@@ -848,7 +848,7 @@ async fn kde_watch(ctx: Arc<Ctx>) {
                 for line in crate::kde::describe_change(last.as_ref(), &info) {
                     info!("{line}");
                 }
-                let lan = info.providers.iter().any(|p| p.starts_with("Lan"));
+                let lan = crate::kde::has_lan_link(&info.providers);
                 ctx.kde_lan
                     .send_if_modified(|l| l.replace(lan) != Some(lan));
                 ctx.set(|s| s.kde_connected = Some(info.reachable));
