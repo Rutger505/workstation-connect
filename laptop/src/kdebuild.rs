@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 pub const BUILD_UNIT: &str = "workstation-connect-kdeconnect-build";
 
 /// (file name, content, mode). The build script hashes exactly these bytes.
-const FILES: [(&str, &str, u32); 8] = [
+const FILES: [(&str, &str, u32); 9] = [
     ("pin", include_str!("../kdeconnect/pin"), 0o644),
     (
         "bluetooth-no-discovery-while-linked.patch",
@@ -39,6 +39,11 @@ const FILES: [(&str, &str, u32); 8] = [
     (
         "device-link-teardown.patch",
         include_str!("../kdeconnect/device-link-teardown.patch"),
+        0o644,
+    ),
+    (
+        "payload-connection-failed.patch",
+        include_str!("../kdeconnect/payload-connection-failed.patch"),
         0o644,
     ),
     ("deps", include_str!("../kdeconnect/deps"), 0o644),
