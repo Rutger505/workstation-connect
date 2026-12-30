@@ -91,7 +91,7 @@ pub struct DeviceInfo {
     pub name: String,
     pub paired: bool,
     pub reachable: bool,
-    /// Active link types, e.g. ["LanLinkProvider"].
+    /// Active link types as kdeconnectd names them: ["LAN"], before 26.08 ["LanLinkProvider"].
     pub providers: Vec<String>,
     /// Link summary; None on kdeconnectd releases without the property (added after 26.08).
     pub connection: Option<String>,
@@ -994,6 +994,13 @@ pub fn links(d: &DeviceInfo) -> String {
     }
 }
 
+/// One of the device's active links is LAN. Case-insensitive: "LAN", "LanLinkProvider" in older releases.
+pub fn has_lan_link(providers: &[String]) -> bool {
+    providers
+        .iter()
+        .any(|p| p.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("lan")))
+}
+
 /// Log lines for a change of the phone's KDE Connect device (all of it when `prev` is None).
 pub fn describe_change(prev: Option<&DeviceInfo>, new: &DeviceInfo) -> Vec<String> {
     let Some(p) = prev.filter(|p| p.id == new.id) else {
@@ -1203,6 +1210,16 @@ mod tests {
             plugins: vec!["kdeconnect_mousepad".into(), "kdeconnect_ping".into()],
             errors: vec![],
         }
+    }
+
+    #[test]
+    fn finds_the_lan_link() {
+        let has = |p: &[&str]| has_lan_link(&p.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(has(&["LAN"]));
+        assert!(has(&["LanLinkProvider"]));
+        assert!(has(&["Bluetooth (beta)", "LAN"]));
+        assert!(!has(&["Bluetooth (beta)"]));
+        assert!(!has(&[]));
     }
 
     #[test]
