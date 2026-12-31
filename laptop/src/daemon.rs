@@ -286,6 +286,8 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     }
     debug!(socket = %socket_path().display(), "tasks starting");
     ctx.uploader.trigger(Reason::Start);
+    // Before the tasks: their first D-Bus call may start kdeconnectd, which reads it only then.
+    kde_logging().await;
 
     // Mirror the phone link into the status.
     let c = ctx.clone();
@@ -900,6 +902,20 @@ async fn kde_pause_sync(ctx: Arc<Ctx>) {
     }
 }
 
+/// kdeconnectd's connection/pairing log on, so an update alone is enough. Only when the drop-in
+/// changed: restarts a running kdeconnectd to apply it.
+async fn kde_logging() {
+    let res = async {
+        if crate::kde::ensure_logging_dropin().await? && crate::kde::unit_active().await? {
+            crate::kde::restart().await?;
+        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = res.await {
+        warn!("kdeconnectd logging: {e:#}");
+    }
+}
+
 /// kdeconnectd watchdog: probes every 2 min (earlier when a KDE Connect call timed out, at
 /// most every 30 s); 2 hung probes in a row → restart its unit, at most once per 10 min. Runs
 /// during pause too: pause only disables link providers, kdeconnectd keeps running. Answers and
@@ -907,12 +923,6 @@ async fn kde_pause_sync(ctx: Arc<Ctx>) {
 async fn kde_watchdog(ctx: Arc<Ctx>) {
     use crate::kde::{Health, Kde};
     use logic::{KdeProbe, KdeVerdict, KdeWatchdog};
-    match std::fs::metadata(crate::kde::logging_dropin_path()) {
-        Ok(_) => debug!("kdeconnectd logging drop-in present"),
-        Err(_) => info!(
-            "kdeconnectd logs little: run `workstation-connect setup` once for its connection/pairing log"
-        ),
-    }
     let mut wd = KdeWatchdog::default();
     let mut kde: Option<Kde> = None;
     let mut last_err: Option<String> = None;
