@@ -906,8 +906,8 @@ async fn kde_pause_sync(ctx: Arc<Ctx>) {
 /// changed: restarts a running kdeconnectd to apply it.
 async fn kde_logging() {
     let res = async {
-        if crate::kde::ensure_logging_dropin().await? && crate::kde::unit_active().await? {
-            crate::kde::restart().await?;
+        if crate::kde::ensure_logging_dropin().await? {
+            crate::kde::restart_if_started().await?;
         }
         anyhow::Ok(())
     };
