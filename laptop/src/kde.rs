@@ -783,6 +783,17 @@ pub async fn restart() -> Result<()> {
     Ok(())
 }
 
+/// Like [`restart`], but leaves a stopped unit alone. Also restarts one that is still starting
+/// (`is-active` calls that inactive): it may have read its unit before a daemon-reload.
+pub async fn restart_if_started() -> Result<()> {
+    let (ok, out) = systemctl(&["try-restart", UNIT]).await?;
+    if !ok {
+        bail!("systemctl --user try-restart {UNIT}: {out}");
+    }
+    info!(unit = UNIT, "kde connect: kdeconnectd restarted if it was running or starting");
+    Ok(())
+}
+
 pub fn logging_dropin_path() -> std::path::PathBuf {
     crate::config::xdg_config()
         .join(DROPIN_DIR)
