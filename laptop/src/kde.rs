@@ -791,7 +791,7 @@ pub fn logging_dropin_path() -> std::path::PathBuf {
 
 pub fn logging_dropin() -> String {
     format!(
-        "# Written by `workstation-connect setup`: kdeconnectd connection/pairing lifecycle in the\n\
+        "# Written by workstation-connect: kdeconnectd connection/pairing lifecycle in the\n\
          # journal (uploaded with the laptop logs). kdeconnect.core only: no packet or plugin content.\n\
          [Service]\n\
          Environment=QT_LOGGING_RULES={QT_LOGGING_RULES}\n"
