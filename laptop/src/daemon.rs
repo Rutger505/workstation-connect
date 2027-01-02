@@ -307,6 +307,7 @@ pub async fn run(cfg: Config, log_filter: &str) -> Result<()> {
     tokio::spawn(link_events(ctx.clone()));
     tokio::spawn(periodic_upload(ctx.clone()));
     tokio::spawn(kde_watch(ctx.clone()));
+    tokio::spawn(crate::notif_trace::run());
     let c = ctx.clone();
     tokio::spawn(
         async move { crate::kdebuild::watch(|b| c.set(|s| s.kde_build = b)).await }

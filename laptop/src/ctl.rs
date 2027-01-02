@@ -1,5 +1,6 @@
 //! CLI client for the daemon socket, plus the waybar module.
 
+use std::io::Write;
 use crate::config::Config;
 use crate::daemon::{Mode, socket_path};
 use crate::kde::{Kde, Phone, Watched};
@@ -158,8 +159,15 @@ pub async fn waybar() -> Result<()> {
             if out["class"] != last["class"] {
                 info!(class = %out["class"], "waybar: state shown");
             }
-            println!("{out}");
-            last = out;
+            match writeln!(std::io::stdout(), "{out}") {
+                Ok(()) => last = out,
+                // The bar restarted or quit; it starts its own new one.
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                    debug!("waybar: bar gone, stopping");
+                    return Ok(());
+                }
+                Err(e) => return Err(e).context("waybar: write to the bar"),
+            }
         }
         tokio::select! {
             r = daemon_rx.changed() => r?,
