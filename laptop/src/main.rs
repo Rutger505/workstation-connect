@@ -13,6 +13,7 @@ mod logging;
 mod logic;
 mod logs;
 mod net;
+mod notif_trace;
 mod phone;
 mod proto;
 mod screen;

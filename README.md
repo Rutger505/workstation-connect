@@ -249,11 +249,15 @@ key to `~/.config/workstation-connect/logs.env` (mode 600, never in the repo; li
 - Failed upload: cursor stays, reason kept, retried at the next trigger or network reconnect (within the limits).
 - The daemon logs KDE Connect changes (reachable, link types, loaded plugins, D-Bus errors) and its
   own KDE Connect actions, so input/notification/clipboard problems show up there too.
+- Phone notifications: one line each under an id (hash of Android's notification key), the same one the app logs when it
+  sends it: `popup shown`, `received, silent`, or the warning `received but no popup within 10 s` (so it uploads). App
+  names only, never titles or text. Needs no setup: the daemon listens on the session bus (`BecomeMonitor`).
 - kdeconnectd itself logs almost nothing by default. The daemon (at start) and `setup` write
   `~/.config/systemd/user/app-org.kde.kdeconnect.daemon@.service.d/workstation-connect-logging.conf`
   (`Environment=QT_LOGGING_RULES=kdeconnect.core.debug=true`): discovery, link up/down, pairing,
   plugin loading. No `kdeconnect.plugin.*` (clipboard/notification content). When it
-  changed, a running kdeconnectd is restarted once; Qt debug lines are journal priority 7, the upload takes all priorities.
+  changed, a running kdeconnectd is restarted once; Qt debug lines are journal priority 7, the upload takes all priorities. Its constant
+  `Converting IPv6 QHostAddress` lines are left out of the upload.
 
 **Faults**: one list, decided in `laptop/src/faults.rs`. The daemon puts it in the status (`faults`), bar and menu show
 exactly that; a fault that lasts also gives a desktop notification (`notify-send`, 30 s), again every 15 min.

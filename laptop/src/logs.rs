@@ -437,6 +437,17 @@ async fn run(cmd: &mut Command) -> Result<(bool, String, String)> {
     ))
 }
 
+/// kdeconnectd says this several times per 15 s as long as it runs (`kdeconnect.core` debug): it
+/// would fill the uploads and make every periodic one look like news.
+const KDE_NOISE: &str = "]: Converting IPv6 QHostAddress(";
+
+fn without_noise(journal: &str) -> String {
+    journal
+        .split_inclusive('\n')
+        .filter(|l| !l.contains(KDE_NOISE))
+        .collect()
+}
+
 /// User journal of workstation-connect, the update and kdeconnect build units and kdeconnectd after
 /// `cursor`. No priority filter on purpose: kdeconnectd's lifecycle lines (QT_LOGGING_RULES
 /// drop-in from `setup`) are Qt debug messages, journal priority 7.
@@ -457,6 +468,7 @@ async fn user_journal(cursor: Option<&str>) -> Result<(String, Option<String>)> 
         cursor,
     )
     .await
+    .map(|(journal, cursor)| (without_noise(&journal), cursor))
 }
 
 /// CLI action lines (logging.rs CLI_IDENTIFIER) after `cursor`.
@@ -975,6 +987,14 @@ async fn serve(mut rx: mpsc::Receiver<Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kdeconnectd_noise_is_no_news() {
+        let noise = "Jan 02 15:59:24.633338 h kdeconnectd[1]: Converting IPv6 QHostAddress(\"::ffff:1.2.3.4\") to IPv4 QHostAddress(\"1.2.3.4\")\n";
+        let news = "Jan 02 15:59:25.0 h kdeconnectd[1]: LanLinkProvider started\n";
+        assert!(!has_new_lines(&without_noise(noise)));
+        assert_eq!(without_noise(&format!("{noise}{news}{noise}")), news);
+    }
 
     #[test]
     fn utc_dates() {
